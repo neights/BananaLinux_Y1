@@ -18,7 +18,7 @@ This fork adapts BananaOS (`0.8.1`) to the **AisRock RK3562 (`roy01c`)** single-
 
 Raw kernel source trees are excluded from Git. Pre-compiled kernel (`6.6.89-banana-roy01c`) and factory bootloader binaries are bundled under:
 
-- **Prebuilt Kernel, DTB & Modules**: [`buildroot/board/roy01c/prebuilt/kernel/`](buildroot/board/roy01c/prebuilt/kernel/README.md) (`Image`, `rk3562-roy01c.dtb`, `modules.tar.gz`)
+- **Prebuilt Kernel, DTB & Modules**: [`buildroot/board/roy01c/prebuilt/kernel/`](buildroot/board/roy01c/prebuilt/kernel/README.md) (`Image.xz.part00..02` auto-reassembled by `post-image.sh`, `rk3562-roy01c.dtb`, `modules.tar.gz`)
 - **Prebuilt U-Boot & BMPs**: `buildroot/board/roy01c/prebuilt/bootloader/` (`uboot.bin`, `rk3562-ro520c-lp3x-v10-linux.dtb`, `bmps/*.bmp`)
 
 See **[buildroot/board/roy01c/prebuilt/kernel/README.md](buildroot/board/roy01c/prebuilt/kernel/README.md)** for full instructions on replacing the prebuilt kernel or placing the Linux 6.6 source tree alongside `banana-os/` to rebuild from source.

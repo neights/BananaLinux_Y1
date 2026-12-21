@@ -7,8 +7,12 @@ PREBUILT_KERNEL_DIR="${ROY01C_PREBUILT_KERNEL_DIR:-$HERE/prebuilt/kernel}"
 BOOTLOADER_DIR="${ROY01C_BOOTLOADER_DIR:-$HERE/prebuilt/bootloader}"
 
 cd "$BINARIES_DIR"
-if [ ! -f "$BINARIES_DIR/Image" ] && [ -f "$PREBUILT_KERNEL_DIR/Image" ]; then
-    cp -f "$PREBUILT_KERNEL_DIR/Image" "$BINARIES_DIR/Image"
+if [ ! -f "$BINARIES_DIR/Image" ]; then
+    if [ -f "$PREBUILT_KERNEL_DIR/Image" ]; then
+        cp -f "$PREBUILT_KERNEL_DIR/Image" "$BINARIES_DIR/Image"
+    elif [ -f "$PREBUILT_KERNEL_DIR/Image.xz.part00" ]; then
+        cat "$PREBUILT_KERNEL_DIR"/Image.xz.part* | xz -dc > "$BINARIES_DIR/Image"
+    fi
 fi
 if [ ! -f "$BINARIES_DIR/rk3562-roy01c.dtb" ] && [ -f "$PREBUILT_KERNEL_DIR/rk3562-roy01c.dtb" ]; then
     cp -f "$PREBUILT_KERNEL_DIR/rk3562-roy01c.dtb" "$BINARIES_DIR/rk3562-roy01c.dtb"

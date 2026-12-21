@@ -6,10 +6,10 @@ This directory contains the pre-compiled **Linux `6.6.89-banana-roy01c`** kernel
 
 ### Kernel (`buildroot/board/roy01c/prebuilt/kernel/`)
 
-- `Image`: Uncompressed AArch64 Linux kernel (`6.6.89-banana-roy01c`), with Panfrost GPU support, initramfs disabled, `CONFIG_SQUASHFS_ZSTD/LZ4/LZO` enabled, and AIC8800 Wi-Fi/BT firmware built in.
+- `Image.xz.part00..02`: Split `xz`-compressed archive of the uncompressed AArch64 Linux kernel `Image` (`6.6.89-banana-roy01c`, SHA-256 `3ce92692bba86268bc6330f9ca4a28e0af35def966b5b5b10ba64ab2439b9090`), with Panfrost GPU support, initramfs disabled, `CONFIG_SQUASHFS_ZSTD/LZ4/LZO` enabled, and AIC8800 Wi-Fi/BT firmware built in. Automatically reassembled & decompressed to `Image` during `make roy01c` by `buildroot/board/roy01c/post-image.sh` (or manually via `cat Image.xz.part* | xz -dc > Image`).
 - `rk3562-roy01c.dtb`: Compiled device tree for the ROY01C board (`DSI-1` `1080×1620@60Hz`, RK817 PMIC/codec, Synaptics DSX touch, `play_joystick`, Panfrost OPP).
 - `modules.tar.gz`: Kernel modules archive (`lib/modules/6.6.89-banana-roy01c/...`, unpacked automatically into `$(TARGET_DIR)` by `buildroot/board/roy01c/post-build.sh`).
-- `SHA256SUMS`: SHA-256 checksums for `Image`, `rk3562-roy01c.dtb`, and `modules.tar.gz`.
+- `SHA256SUMS`: SHA-256 checksums for `Image.xz.part00..02`, `rk3562-roy01c.dtb`, and `modules.tar.gz`.
 
 ### Bootloader (`buildroot/board/roy01c/prebuilt/bootloader/`)
 
@@ -23,7 +23,7 @@ This directory contains the pre-compiled **Linux `6.6.89-banana-roy01c`** kernel
 
 If you build `Image`, `rk3562-roy01c.dtb`, and `lib/modules/6.6.89-banana-roy01c` externally:
 
-1. Copy the new `Image` and `rk3562-roy01c.dtb` into `buildroot/board/roy01c/prebuilt/kernel/`.
+1. Copy the new `Image` and `rk3562-roy01c.dtb` into `buildroot/board/roy01c/prebuilt/kernel/` (or replace `Image.xz.part*` via `xz -c Image | split -b 3700000 -d -a 2 - buildroot/board/roy01c/prebuilt/kernel/Image.xz.part` and remove `Image`; `post-image.sh` supports raw `Image` first and falls back to `Image.xz.part*`).
 2. Pack the matching `/lib/modules/<kver>` directory preserving the `lib/modules/...` relative prefix:
    ```sh
    tar -czf buildroot/board/roy01c/prebuilt/kernel/modules.tar.gz \
@@ -31,7 +31,7 @@ If you build `Image`, `rk3562-roy01c.dtb`, and `lib/modules/6.6.89-banana-roy01c
    ```
 3. Regenerate `SHA256SUMS`:
    ```sh
-   (cd buildroot/board/roy01c/prebuilt/kernel && sha256sum Image rk3562-roy01c.dtb modules.tar.gz > SHA256SUMS)
+   (cd buildroot/board/roy01c/prebuilt/kernel && sha256sum Image.xz.part* rk3562-roy01c.dtb modules.tar.gz > SHA256SUMS)
    ```
 4. Re-run `make roy01c` (or run `post-build.sh`, `mksquashfs`, and `post-image.sh` directly).
 
