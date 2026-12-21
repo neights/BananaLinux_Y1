@@ -68,8 +68,17 @@ if [ -z "$PW" ] || [ -z "$PH" ]; then
     PH=768
 fi
 
+BOARD=$(/usr/libexec/banana/board 2>/dev/null)
+if [ "$BOARD" = roy01c ] && [ "$PH" -gt "$PW" ] 2>/dev/null; then
+    _T=$PW; PW=$PH; PH=$_T
+fi
+
 # the panels as one SDL display, the top one above (SDL's offscreen GLES driver, scanned out straight to them)
-export SDL_VIDEODRIVER=offscreen SDL_BANANA_PANELS=stack SDL_BANANA_TOP=${BANANA_TOP:-DSI-2}
+if [ "$BOARD" = roy01c ]; then
+    export SDL_VIDEODRIVER=kmsdrm SDL_KMSDRM_FIRST=${BANANA_TOP:-DSI-1} SDL_KMSDRM_ROTATE=${BANANA_ROTATE:-270}
+else
+    export SDL_VIDEODRIVER=offscreen SDL_BANANA_PANELS=stack SDL_BANANA_TOP=${BANANA_TOP:-DSI-2}
+fi
 # no MAME warning screen before the game (patch 0005): "requires external artwork", "ROM needs redump"; still logged.
 # MAME's menu (F) with only what a player here uses, and Quit (patch 0006)
 # The menu and MAME's messages on the top panel only, in a two-screen game too (patch 0007), in larger text: 16 lines
@@ -78,7 +87,11 @@ export BANANA_NO_WARNINGS=1 BANANA_SHORT_MENU=1 BANANA_UI_HEIGHT=$PH BANANA_FONT
 # Mesa's shader cache on the card, not the read-only /
 export HOME=$D
 # the pad as an SDL game controller (its line in SDL's community database)
-export SDL_GAMECONTROLLERCONFIG="190000004b4800000111000000010000,RetroGame Joypad,a:b1,b:b0,back:b8,dpdown:b14,dpleft:b15,dpright:b16,dpup:b13,leftshoulder:b4,leftstick:b11,lefttrigger:b6,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b12,righttrigger:b7,rightx:a2,righty:a3,start:b9,x:b2,y:b3,platform:Linux,"
+if [ "$BOARD" = roy01c ]; then
+    export SDL_GAMECONTROLLERCONFIG="19000f6a706c61795f6a6f7973746900,play_joystick,a:b1,b:b0,back:b8,guide:b13,dpdown:b15,dpleft:b16,dpright:b17,dpup:b14,leftshoulder:b4,leftstick:b11,lefttrigger:b6,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b12,righttrigger:b7,rightx:a3,righty:a4,start:b9,x:b2,y:b3,platform:Linux,"
+else
+    export SDL_GAMECONTROLLERCONFIG="190000004b4800000111000000010000,RetroGame Joypad,a:b1,b:b0,back:b8,dpdown:b14,dpleft:b15,dpright:b16,dpup:b13,leftshoulder:b4,leftstick:b11,lefttrigger:b6,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b12,righttrigger:b7,rightx:a2,righty:a3,start:b9,x:b2,y:b3,platform:Linux,"
+fi
 # the LCDs drawn at most as wide as they are shown (a panel; half of one side by side): the SVG is drawn on the CPU
 export BANANA_SVG_MAXW=$PW
 VIEW="Background"

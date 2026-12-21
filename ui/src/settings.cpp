@@ -523,6 +523,25 @@ namespace banana
 	}
 
 	static const char* BACKLIGHT[2] = { "backlight1", "backlight0" };
+	static std::string resolveBacklight(const std::string& dir, int i)
+	{
+		std::string b = dir + "/" + BACKLIGHT[i];
+		if (access((b + "/max_brightness").c_str(), F_OK) == 0) return b;
+		if (DIR* d = opendir(dir.c_str()))
+		{
+			struct dirent* e;
+			std::string found;
+			while ((e = readdir(d)))
+			{
+				if (e->d_name[0] == '.') continue;
+				std::string c = dir + "/" + e->d_name;
+				if (access((c + "/max_brightness").c_str(), F_OK) == 0) { found = c; break; }
+			}
+			closedir(d);
+			if (!found.empty()) return found;
+		}
+		return b;
+	}
 	static int backlightPair(const std::string& path, int i)
 	{
 		int t = 0, b = 0;
@@ -1355,7 +1374,7 @@ namespace banana
 			int i = it.key == "bottom" ? 1 : 0, pm = backlightPair(runDir + "/dim", i);	// (dimmed now: the level before)
 			if (pm <= 0)
 			{
-				std::string b = backlightDir + "/" + BACKLIGHT[i];
+				std::string b = resolveBacklight(backlightDir, i);
 				int max = atoi(readLine(b + "/max_brightness").c_str()), cur = atoi(readLine(b + "/brightness").c_str());
 				if (max > 0 && cur > 0) pm = (cur * 1000 + max / 2) / max;
 			}
@@ -1632,14 +1651,14 @@ namespace banana
 		if (it.kind == Item::BRIGHTNESS)
 		{
 			int pm = atoi(v.c_str()), i = it.key == "bottom" ? 1 : 0;
-			std::string b = backlightDir + "/" + BACKLIGHT[i];
+			std::string b = resolveBacklight(backlightDir, i);
 			int max = atoi(readLine(b + "/max_brightness").c_str());
 			if (max > 0) std::ofstream(b + "/brightness") << std::max(1, (max * pm + 500) / 1000) << "\n";
 			// both panels' levels kept for bananad to restore at boot: this one changed, the other as it was
 			int other = backlightPair(data + "/backlight", 1 - i);
 			if (other <= 0)
 			{
-				std::string o = backlightDir + "/" + BACKLIGHT[1 - i];
+				std::string o = resolveBacklight(backlightDir, 1 - i);
 				int omax = atoi(readLine(o + "/max_brightness").c_str());
 				other = omax > 0 ? (atoi(readLine(o + "/brightness").c_str()) * 1000 + omax / 2) / omax : pm;
 			}

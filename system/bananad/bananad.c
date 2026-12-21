@@ -1735,16 +1735,41 @@ static void brightness(int dir)
  * bottom one (dsi0, DSI-1), as the device trees of both handhelds have it. The level kept in /data/banana/backlight is
  * "<top> <bottom>" in thousandths of the maximum; a file with one number (before 0.4.2) is both. */
 static const char *BL[2] = { "backlight1", "backlight0" };	/* top, bottom */
+static const char *bl_name(int i)
+{
+	static int scanned;
+	static char single[64];
+	char p[96];
+	snprintf(p, sizeof p, "/sys/class/backlight/%s/max_brightness", BL[i]);
+	if (access(p, F_OK) == 0) return BL[i];
+	if (i != 0) return NULL;	/* single-panel hardware has no separate bottom backlight */
+	if (!scanned) {
+		scanned = 1;
+		DIR *d = opendir("/sys/class/backlight");
+		if (d) {
+			struct dirent *e;
+			while ((e = readdir(d))) {
+				if (e->d_name[0] == '.') continue;
+				snprintf(p, sizeof p, "/sys/class/backlight/%.63s/max_brightness", e->d_name);
+				if (access(p, F_OK) == 0) { snprintf(single, sizeof single, "%s", e->d_name); break; }
+			}
+			closedir(d);
+		}
+	}
+	return single[0] ? single : NULL;
+}
 static void backlight_set_one(int i, int pm)
 {
+	const char *name = bl_name(i);
+	if (!name) return;
 	char p[96], v[32];
-	snprintf(p, sizeof p, "/sys/class/backlight/%s/max_brightness", BL[i]);
+	snprintf(p, sizeof p, "/sys/class/backlight/%s/max_brightness", name);
 	int max = read_int(p, 0);
 	if (max <= 0) return;
 	int nv = (max * pm + 500) / 1000;	/* (rounded both ways: the panels' 1666 steps kept in thousandths, a level
 						 * saved and restored at every shutdown no longer creeps down a step each time) */
 	if (nv < 1) nv = 1;
-	snprintf(p, sizeof p, "/sys/class/backlight/%s/brightness", BL[i]);
+	snprintf(p, sizeof p, "/sys/class/backlight/%s/brightness", name);
 	snprintf(v, sizeof v, "%d", nv);
 	write_file(p, v);
 }
@@ -1768,10 +1793,12 @@ static int read_pair(const char *path, int *top, int *bottom)
 /* a panel's level now, in thousandths of its maximum (-1: no such backlight) */
 static int backlight_permille(int i)
 {
+	const char *name = bl_name(i);
+	if (!name) return -1;
 	char p[96];
-	snprintf(p, sizeof p, "/sys/class/backlight/%s/max_brightness", BL[i]);
+	snprintf(p, sizeof p, "/sys/class/backlight/%s/max_brightness", name);
 	int max = read_int(p, 0);
-	snprintf(p, sizeof p, "/sys/class/backlight/%s/brightness", BL[i]);
+	snprintf(p, sizeof p, "/sys/class/backlight/%s/brightness", name);
 	return max > 0 ? (read_int(p, 0) * 1000 + max / 2) / max : -1;
 }
 
@@ -1827,13 +1854,15 @@ static void dim(void)
 		/* (dim_level is per backlight already; the pair, top and bottom, from those levels before dimming) */
 		int lv[2] = { -1, -1 };
 		for (int k = 0; k < dim_count; k++)
-			for (int i = 0; i < 2; i++)
-				if (!strcmp(dim_name[k], BL[i])) {
+			for (int i = 0; i < 2; i++) {
+				const char *name = bl_name(i);
+				if (name && !strcmp(dim_name[k], name)) {
 					char p[96];
-					snprintf(p, sizeof p, "/sys/class/backlight/%s/max_brightness", BL[i]);
+					snprintf(p, sizeof p, "/sys/class/backlight/%s/max_brightness", name);
 					int max = read_int(p, 0);
 					if (max > 0) lv[i] = dim_level[k] * 1000 / max;
 				}
+			}
 		/* (fopen, not write_file: that one opens without O_CREAT, for sysfs, and this file is new each time: never
 		 * written, rcK saved the dimmed level as the user's at every shutdown during a dim, 30% less each time: the
 		 * black screens of 0.5.0-beta.3) */

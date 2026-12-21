@@ -129,7 +129,7 @@ struct drm_mode_fb_cmd { uint32_t fb_id, width, height, pitch, bpp, depth, handl
 
 namespace banana {
 
-enum class Key { UP, DOWN, LEFT, RIGHT, A, B, X, Y, L, R, SELECT, START, UNKNOWN };
+enum class Key { UP, DOWN, LEFT, RIGHT, A, B, X, Y, L, R, SELECT, START, SWAP, UNKNOWN };
 
 struct InputEvent {
 	enum Type { PRESS, RELEASE, TOUCH_UP } type;
@@ -169,6 +169,45 @@ class Display {
 		} bufs[2];
 	} panels[2];
 	int drm_fd = -1;
+	bool single = false;
+	int physW = 0, physH = 0, rotDeg = 0, logW = 640, logH = 480, xOff = 0, yOff = 0, active = 0;
+
+	static int configuredRotate(int pw, int ph)
+	{
+		if (const char *env = getenv("BANANA_ROTATE")) {
+			int d = atoi(env);
+			if (d == 0 || d == 90 || d == 180 || d == 270) return d;
+		}
+		return ph > pw ? 270 : 0;
+	}
+
+	void blitRot(Panel &p, const uint32_t *src)
+	{
+		uint32_t *dst = p.bufs[p.front].map;
+		int pitchW = (int)(p.bufs[p.front].pitch / 4);
+		if (!dst || !src || pitchW <= 0) return;
+		if (rotDeg == 0) {
+			for (int y = 0; y < logH; y++)
+				memcpy(dst + (size_t)(y + yOff) * pitchW + xOff, src + (size_t)y * logW, (size_t)logW * 4);
+			return;
+		}
+		for (int y = 0; y < logH; y++) {
+			const uint32_t *s = src + (size_t)y * logW;
+			if (rotDeg == 270) {
+				int px = y + yOff;
+				for (int x = 0; x < logW; x++)
+					dst[(size_t)(physH - 1 - (x + xOff)) * pitchW + px] = s[x];
+			} else if (rotDeg == 90) {
+				int px = physW - 1 - (y + yOff);
+				for (int x = 0; x < logW; x++)
+					dst[(size_t)(x + xOff) * pitchW + px] = s[x];
+			} else if (rotDeg == 180) {
+				int py = physH - 1 - (y + yOff);
+				for (int x = 0; x < logW; x++)
+					dst[(size_t)py * pitchW + (physW - 1 - (x + xOff))] = s[x];
+			}
+		}
+	}
 
 	bool alloc_fb(Panel &p, int idx)
 	{
@@ -299,14 +338,53 @@ public:
 			error = "No connected DRM panel";
 			return false;
 		}
+		if (!panels[1].connected) {
+			single = true;
+			physW = panels[0].w;
+			physH = panels[0].h;
+			rotDeg = configuredRotate(physW, physH);
+			int vw = (rotDeg == 90 || rotDeg == 270) ? physH : physW;
+			int vh = (rotDeg == 90 || rotDeg == 270) ? physW : physH;
+			logW = (vh * 4) / 3;
+			if (logW > vw) logW = vw;
+			logH = (logW * 3) / 4;
+			xOff = (vw - logW) / 2;
+			yOff = (vh - logH) / 2;
+			for (int b = 0; b < 2; b++)
+				if (panels[0].bufs[b].map) memset(panels[0].bufs[b].map, 0, panels[0].bufs[b].size);
+		}
 		return true;
 	}
 
-	int width() const { return panels[0].w; }
-	int height() const { return panels[0].h; }
+	int width() const { return single ? logW : panels[0].w; }
+	int height() const { return single ? logH : panels[0].h; }
+	bool isSingle() const { return single; }
+	int rotation() const { return rotDeg; }
+	int viewWidth() const { return (rotDeg == 90 || rotDeg == 270) ? physH : physW; }
+	int viewHeight() const { return (rotDeg == 90 || rotDeg == 270) ? physW : physH; }
+	int offsetX() const { return xOff; }
+	int offsetY() const { return yOff; }
+	int activeScreen() const { return active; }
+	void toggleActive() { if (single) active ^= 1; }
 
 	void present(const uint32_t *screens[2])
 	{
+		if (single) {
+			Panel &p = panels[0];
+			const uint32_t *src = screens[active] ? screens[active] : screens[0];
+			if (!p.connected || !src) return;
+			blitRot(p, src);
+			struct drm_mode_crtc setc = {};
+			setc.crtc_id = p.crtc_id;
+			setc.fb_id = p.bufs[p.front].fb_id;
+			setc.set_connectors_ptr = (uintptr_t)&p.connector_id;
+			setc.count_connectors = 1;
+			setc.mode = p.mode;
+			setc.mode_valid = 1;
+			drm_ioctl(drm_fd, DRM_IOCTL_MODE_SETCRTC, &setc);
+			p.front ^= 1;
+			return;
+		}
 		for (int i = 0; i < 2; ++i) {
 			Panel &p = panels[i];
 			if (!p.connected || !screens[i]) continue;
@@ -335,6 +413,27 @@ class Input {
 	};
 	std::vector<Dev> devs;
 	int scr_w = 640, scr_h = 480;
+	int rot_deg = 0, view_w = 0, view_h = 0, off_x = 0, off_y = 0;
+
+	bool mapTouch(const Dev *dev, int raw_x, int raw_y, int &ox, int &oy) const
+	{
+		int sp = dev->max_x > dev->min_x ? dev->max_x - dev->min_x + 1 : 0;
+		int sn = dev->max_y > dev->min_y ? dev->max_y - dev->min_y + 1 : 0;
+		if (view_w > 0 && view_h > 0 && sp > 0 && sn > 0) {
+			float fx = (float)(raw_x - dev->min_x) / (float)sp;
+			float fy = (float)(raw_y - dev->min_y) / (float)sn;
+			float lx = fx, ly = fy;
+			if (rot_deg == 270) { lx = 1.0f - fy; ly = fx; }
+			else if (rot_deg == 90) { lx = fy; ly = 1.0f - fx; }
+			else if (rot_deg == 180) { lx = 1.0f - fx; ly = 1.0f - fy; }
+			ox = (int)(lx * view_w) - off_x;
+			oy = (int)(ly * view_h) - off_y;
+			return ox >= 0 && ox < scr_w && oy >= 0 && oy < scr_h;
+		}
+		ox = sp > 0 ? (raw_x - dev->min_x) * scr_w / sp : raw_x;
+		oy = sn > 0 ? (raw_y - dev->min_y) * scr_h / sn : raw_y;
+		return true;
+	}
 
 	static bool testBit(const unsigned long *bits, int n)
 	{
@@ -357,12 +456,18 @@ class Input {
 		case BTN_TR: case BTN_TR2: case KEY_PAGEDOWN: return Key::R;
 		case BTN_START: case KEY_S: return Key::START;
 		case BTN_SELECT: case KEY_TAB: return Key::SELECT;
+		case BTN_THUMBR: return Key::SWAP;
 		default: return Key::UNKNOWN;
 		}
 	}
 
 public:
 	bool debug = false;
+
+	void setLayout(int r, int vw, int vh, int ox, int oy)
+	{
+		rot_deg = r; view_w = vw; view_h = vh; off_x = ox; off_y = oy;
+	}
 
 	~Input()
 	{
@@ -452,12 +557,9 @@ public:
 						int s = dev->slot;
 						if (ev.value >= 0) dev->tid[s] = ev.value;
 						else if (dev->tid[s] != -1) {
-							int x = dev->tx[s], y = dev->ty[s];
-							int sp = dev->max_x > dev->min_x ? dev->max_x - dev->min_x + 1 : 0;
-							int sn = dev->max_y > dev->min_y ? dev->max_y - dev->min_y + 1 : 0;
-							if (sp > 0) x = (x - dev->min_x) * scr_w / sp;
-							if (sn > 0) y = (y - dev->min_y) * scr_h / sn;
-							cb({ InputEvent::TOUCH_UP, Key::UNKNOWN, 1, x, y });
+							int x = 0, y = 0;
+							if (mapTouch(dev, dev->tx[s], dev->ty[s], x, y))
+								cb({ InputEvent::TOUCH_UP, Key::UNKNOWN, 1, x, y });
 							dev->tid[s] = -1;
 						}
 					} else if (ev.code == ABS_MT_POSITION_X) dev->tx[dev->slot] = ev.value;
@@ -465,12 +567,9 @@ public:
 					else if (ev.code == ABS_X) dev->tx[dev->slot] = ev.value;
 					else if (ev.code == ABS_Y) dev->ty[dev->slot] = ev.value;
 				} else if (ev.type == EV_KEY && ev.code == BTN_TOUCH && ev.value == 0) {
-					int x = dev->tx[0], y = dev->ty[0];
-					int sp = dev->max_x > dev->min_x ? dev->max_x - dev->min_x + 1 : 0;
-					int sn = dev->max_y > dev->min_y ? dev->max_y - dev->min_y + 1 : 0;
-					if (sp > 0) x = (x - dev->min_x) * scr_w / sp;
-					if (sn > 0) y = (y - dev->min_y) * scr_h / sn;
-					cb({ InputEvent::TOUCH_UP, Key::UNKNOWN, 1, x, y });
+					int x = 0, y = 0;
+					if (mapTouch(dev, dev->tx[0], dev->ty[0], x, y))
+						cb({ InputEvent::TOUCH_UP, Key::UNKNOWN, 1, x, y });
 				}
 			} else if (ev.type == EV_KEY && ev.value != 2) {
 				Key k = mapKey(ev.code);
@@ -493,7 +592,7 @@ using banana::Input;
 using banana::InputEvent;
 using banana::Key;
 #else
-enum class Key { UP, DOWN, LEFT, RIGHT, A, B, X, Y, L, R, SELECT, START, UNKNOWN };
+enum class Key { UP, DOWN, LEFT, RIGHT, A, B, X, Y, L, R, SELECT, START, SWAP, UNKNOWN };
 struct InputEvent {
 	enum Type { PRESS, RELEASE, TOUCH_UP } type = PRESS;
 	Key key = Key::UNKNOWN;
@@ -3226,6 +3325,8 @@ int main(int argc, char **argv)
 	banana::Input in;
 	in.debug = a.inputDebug;
 	in.open(W, H);
+	if (disp.isSingle())
+		in.setLayout(disp.rotation(), disp.viewWidth(), disp.viewHeight(), disp.offsetX(), disp.offsetY());
 
 	app.rebuild();
 	bool dirty = true;
@@ -3273,9 +3374,12 @@ int main(int argc, char **argv)
 			if (!(pfds[i].revents & POLLIN)) continue;
 			in.read(fds[i], [&](const InputEvent &ev) {
 				if (ev.type == InputEvent::TOUCH_UP) {
-					app.onTouch((int)std::lround(ev.x / sc), (int)std::lround(ev.y / sc));
+					if (!disp.isSingle() || disp.activeScreen() == 1)
+						app.onTouch((int)std::lround(ev.x / sc), (int)std::lround(ev.y / sc));
 				} else if (ev.type == InputEvent::RELEASE) {
 					app.onKeyUp(ev.key);
+				} else if (ev.key == Key::SWAP) {
+					disp.toggleActive();
 				} else {
 					app.onKey(ev.key);
 				}

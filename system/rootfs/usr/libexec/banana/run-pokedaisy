@@ -28,7 +28,12 @@ export POCKET_FULLSCREEN=1 POCKET_CORE_DIR=$APP
 export POCKET_MENU_COMBO=off
 # PokeDaisy reads SDL's buttons by place (an Xbox pad's: a = the bottom one), the pad's own SDL mapping names them by
 # the printed letters, so A quit the game list and B started a game (2026-11-18, PokeDaisy 1.6.1 on the Plus)
-export SDL_GAMECONTROLLERCONFIG="190000004b4800000111000000010000,retrogame_joypad,a:b0,b:b1,x:b3,y:b2,back:b8,guide:b10,start:b9,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,leftstick:b11,rightstick:b12,dpup:b13,dpdown:b14,dpleft:b15,dpright:b16,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,"
+BOARD=$(/usr/libexec/banana/board 2>/dev/null)
+if [ "$BOARD" = roy01c ]; then
+    export SDL_GAMECONTROLLERCONFIG="19000f6a706c61795f6a6f7973746900,play_joystick,a:b0,b:b1,x:b3,y:b2,back:b8,guide:b13,start:b9,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,leftstick:b11,rightstick:b12,dpup:b14,dpdown:b15,dpleft:b16,dpright:b17,leftx:a0,lefty:a1,rightx:a3,righty:a4,platform:Linux,"
+else
+    export SDL_GAMECONTROLLERCONFIG="190000004b4800000111000000010000,retrogame_joypad,a:b0,b:b1,x:b3,y:b2,back:b8,guide:b10,start:b9,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,leftstick:b11,rightstick:b12,dpup:b13,dpdown:b14,dpleft:b15,dpright:b16,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,"
+fi
 R=
 for s in gba gb gbc nds; do
     [ -d /data/roms/$s ] && R="$R${R:+:}/data/roms/$s"
@@ -43,7 +48,10 @@ export POCKET_ROM_DIRS="$R"
 # the bottom panel (the touch screen on both RG DS models), with the top panel dark. Temporary: once PokeDaisy's
 # releases have it, this test is always true and the one-panel branch can go (with the image's patch,
 # buildroot/package/pokedaisy/0001-*.patch).
-if two_screens $APP; then
+if [ "$BOARD" = roy01c ]; then
+    export SDL_VIDEODRIVER=kmsdrm SDL_KMSDRM_FIRST=${BANANA_TOP:-DSI-1} SDL_KMSDRM_ROTATE=${BANANA_ROTATE:-270}
+    two_screens $APP && export POCKET_SECOND_SCREEN=right
+elif two_screens $APP; then
     export SDL_VIDEODRIVER=offscreen SDL_BANANA_PANELS=stack SDL_BANANA_TOP=${BANANA_TOP:-DSI-2}
     export POCKET_SECOND_SCREEN=below
 else

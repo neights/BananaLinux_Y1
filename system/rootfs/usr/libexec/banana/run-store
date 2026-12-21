@@ -9,4 +9,11 @@ mkdir -p $S/data $S/apps $S/tiles
 cd $S
 export DK_DATA=$S/data DK_TOP=${BANANA_TOP:-DSI-2} DK_TOUCH_BOTTOM=${BANANA_TOUCH:-fe5e0000.i2c}
 export RNDS_STORE_CLI=/usr/share/banana/apps/store/rocknixds-store RNDS_STORE_DATA=$S/data RNDS_STORE_PLATFORM=banana
+if [ "$(/usr/libexec/banana/board 2>/dev/null)" = roy01c ] &&
+   [ -e /sys/class/drm/card0-DSI-1/modes ]; then
+    export SDL_VIDEODRIVER=kmsdrm SDL_KMSDRM_FIRST=${BANANA_TOP:-DSI-1} SDL_KMSDRM_ROTATE=${BANANA_ROTATE:-270}
+    export DK_SDL_LAYOUT=side DK_WINDOW_SIZE=800x600
+    export SDL_GAMECONTROLLERCONFIG="19000f6a706c61795f6a6f7973746900,play_joystick,a:b1,b:b0,back:b8,guide:b13,dpdown:b15,dpleft:b16,dpright:b17,dpup:b14,leftshoulder:b4,leftstick:b11,lefttrigger:b6,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b12,righttrigger:b7,rightx:a3,righty:a4,start:b9,x:b2,y:b3,platform:Linux,"
+    exec /usr/bin/rocknixds-store-ui --backend sdl
+fi
 exec /usr/bin/rocknixds-store-ui --backend kms

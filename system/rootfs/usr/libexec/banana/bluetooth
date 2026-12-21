@@ -112,6 +112,7 @@ callback() {
 
 up() {
     running && return 0
+    rfkill unblock bluetooth 2>/dev/null || :
     modprobe -a hci_uart hidp 2>/dev/null
     # hci0 once hci_uart has bound the serdev device (the firmware is loaded when bluetoothd powers it)
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -d /sys/class/bluetooth/hci0 ] && break; sleep 0.25; done
@@ -172,9 +173,13 @@ down() {
     killall -9 bluetoothd bluealsa 2>/dev/null
     stop /run/dbus-daemon.pid
     rm -f /run/dbus/system_bus_socket
-    # the chip's Bluetooth off (hci_uart's remove drops its enable GPIO), and the stack out of memory
-    modprobe -r hci_uart hidp 2>/dev/null
-    modprobe -r btrtl bluetooth 2>/dev/null
+    # the chip's Bluetooth off (hci_uart's remove drops its enable GPIO, or rfkill on built-in AIC8800), and the stack out of memory
+    if [ "$(/usr/libexec/banana/board 2>/dev/null)" = roy01c ]; then
+        rfkill block bluetooth 2>/dev/null || :
+    else
+        modprobe -r hci_uart hidp 2>/dev/null
+        modprobe -r btrtl bluetooth 2>/dev/null
+    fi
     return 0
 }
 

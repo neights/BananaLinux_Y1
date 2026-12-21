@@ -5,6 +5,7 @@
 # /data/banana/panel-tune.txt; delete that file to tune again.
 REPORT=/data/banana/panel-tune.txt
 [ -f $REPORT ] && exit 0
+[ "$(/usr/libexec/banana/board 2>/dev/null)" = roy01c ] && exit 0
 sleep 5     # the panels lit and the menu up first
 grep -qs ' /sys/kernel/debug ' /proc/mounts || mount -t debugfs debugfs /sys/kernel/debug
 S=$(cat /run/banana/slot 2>/dev/null || echo a)     # the slot that booted
