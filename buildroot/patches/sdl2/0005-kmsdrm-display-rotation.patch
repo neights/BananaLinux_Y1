@@ -1,0 +1,1023 @@
+From: BananaOS <banana@localhost>
+Subject: [PATCH] kmsdrm: optional display rotation (SDL_KMSDRM_ROTATE) with proxy FBO and evdev rotation
+
+When SDL_KMSDRM_ROTATE=90|180|270 is set, report the rotated logical
+display size (e.g. 1620x1080 on a 1080x1620 portrait panel), rotate evdev
+touch/abs-mouse coordinates to match, and transparently render GLES/SDL2
+renderer output to an offscreen proxy FBO that is rotated onto physical
+FBO 0 during KMSDRM_GLES_SwapWindow. Disabled (0) by default.
+
+---
+--- a/src/core/linux/SDL_evdev.c
++++ b/src/core/linux/SDL_evdev.c
+@@ -49,6 +49,29 @@
+ #include "../../core/linux/SDL_evdev_capabilities.h"
+ #include "../../core/linux/SDL_udev.h"
+ 
++/* Banana: rotate touch/abs-mouse normalized coordinates when SDL_KMSDRM_ROTATE is set */
++static int evdev_kmsdrm_rotate_deg(void)
++{
++    const char *env = SDL_getenv("SDL_KMSDRM_ROTATE");
++    int deg = (env && *env) ? SDL_atoi(env) : 0;
++    return (deg == 90 || deg == 180 || deg == 270) ? deg : 0;
++}
++
++static void evdev_rotate_norm(float *nx, float *ny, int deg)
++{
++    float ox = *nx, oy = *ny;
++    if (deg == 270) {
++        *nx = 1.0f - oy;
++        *ny = ox;
++    } else if (deg == 90) {
++        *nx = oy;
++        *ny = 1.0f - ox;
++    } else if (deg == 180) {
++        *nx = 1.0f - ox;
++        *ny = 1.0f - oy;
++    }
++}
++
+ /* These are not defined in older Linux kernel headers */
+ #ifndef SYN_DROPPED
+ #define SYN_DROPPED 3
+@@ -518,10 +541,13 @@
+                         } else if (item->range_x > 0 && item->range_y > 0) {
+                             /* TODO: test with multiple display scenarios */
+                             SDL_DisplayMode mode;
++                            float nx = (float)(item->mouse_x - item->min_x) / (float)item->range_x;
++                            float ny = (float)(item->mouse_y - item->min_y) / (float)item->range_y;
++                            evdev_rotate_norm(&nx, &ny, evdev_kmsdrm_rotate_deg());
+                             SDL_GetCurrentDisplayMode(0, &mode);
+                             SDL_SendMouseMotion(mouse->focus, (SDL_MouseID)item->fd, item->relative_mouse,
+-                                (item->mouse_x - item->min_x) * mode.w / item->range_x,
+-                                (item->mouse_y - item->min_y) * mode.h / item->range_y);
++                                (int)(nx * mode.w),
++                                (int)(ny * mode.h));
+                         }
+ 
+                         if (item->mouse_wheel != 0 || item->mouse_hwheel != 0) {
+@@ -545,6 +571,7 @@
+ #ifdef SDL_VIDEO_DRIVER_DUMMY
+                             BP_MapTouch(&norm_x, &norm_y);   /* Banana: onto the bottom panel's part of the window */
+ #endif
++                            evdev_rotate_norm(&norm_x, &norm_y, evdev_kmsdrm_rotate_deg());
+                             if (item->touchscreen_data->range_pressure > 0) {
+                                 norm_pressure = (float)(item->touchscreen_data->slots[j].pressure - item->touchscreen_data->min_pressure) /
+                                                 (float)item->touchscreen_data->range_pressure;
+--- a/src/video/kmsdrm/SDL_kmsdrmopengles.h
++++ b/src/video/kmsdrm/SDL_kmsdrmopengles.h
+@@ -30,16 +30,17 @@
+ 
+ /* OpenGLES functions */
+ #define KMSDRM_GLES_GetAttribute SDL_EGL_GetAttribute
+-#define KMSDRM_GLES_GetProcAddress SDL_EGL_GetProcAddress
+-#define KMSDRM_GLES_DeleteContext SDL_EGL_DeleteContext
+ #define KMSDRM_GLES_GetSwapInterval SDL_EGL_GetSwapInterval
+ 
+ extern void KMSDRM_GLES_DefaultProfileConfig(_THIS, int *mask, int *major, int *minor);
+ extern int KMSDRM_GLES_SetSwapInterval(_THIS, int interval);
+ extern int KMSDRM_GLES_LoadLibrary(_THIS, const char *path);
++extern void *KMSDRM_GLES_GetProcAddress(_THIS, const char *proc);
+ extern SDL_GLContext KMSDRM_GLES_CreateContext(_THIS, SDL_Window *window);
+ extern int KMSDRM_GLES_SwapWindow(_THIS, SDL_Window *window);
+ extern int KMSDRM_GLES_MakeCurrent(_THIS, SDL_Window *window, SDL_GLContext context);
++extern void KMSDRM_GLES_DeleteContext(_THIS, SDL_GLContext context);
++extern void KMSDRM_GLES_GetDrawableSize(_THIS, SDL_Window *window, int *w, int *h);
+ 
+ #endif /* SDL_VIDEO_DRIVER_KMSDRM */
+ 
+--- a/src/video/kmsdrm/SDL_kmsdrmopengles.c
++++ b/src/video/kmsdrm/SDL_kmsdrmopengles.c
+@@ -29,12 +29,656 @@
+ #include "SDL_kmsdrmvideo.h"
+ #include "SDL_kmsdrmopengles.h"
+ #include "SDL_kmsdrmdyn.h"
++#include <EGL/eglext.h>
++#include <GLES2/gl2.h>
++#include <GLES2/gl2ext.h>
+ #include <errno.h>
+ 
+ #ifndef EGL_PLATFORM_GBM_MESA
+ #define EGL_PLATFORM_GBM_MESA 0x31D7
+ #endif
+ 
++#ifndef GL_READ_FRAMEBUFFER
++#define GL_READ_FRAMEBUFFER 0x8CA8
++#endif
++#ifndef GL_DRAW_FRAMEBUFFER
++#define GL_DRAW_FRAMEBUFFER 0x8CA9
++#endif
++#ifndef GL_READ_FRAMEBUFFER_BINDING
++#define GL_READ_FRAMEBUFFER_BINDING 0x8CAA
++#endif
++#ifndef GL_DEPTH24_STENCIL8
++#define GL_DEPTH24_STENCIL8 0x88F0
++#endif
++#ifndef GL_VERTEX_ARRAY_BINDING
++#define GL_VERTEX_ARRAY_BINDING 0x85B5
++#endif
++#ifndef GL_SAMPLER_BINDING
++#define GL_SAMPLER_BINDING 0x8919
++#endif
++
++/* Banana: thread-local active proxy FBO for SDL_KMSDRM_ROTATE */
++static __thread unsigned int tls_rot_fbo = 0;
++static __thread int tls_in_rot_blit = 0;
++
++__attribute__((visibility("default"))) unsigned int SDLCALL SDL_KMSDRM_GetActiveRotateFBO(void)
++{
++    return tls_in_rot_blit ? 0 : tls_rot_fbo;
++}
++
++typedef struct KMSDRM_RotGL
++{
++    SDL_bool loaded;
++    void (GL_APIENTRY *glGenFramebuffers)(GLsizei, GLuint *);
++    void (GL_APIENTRY *glDeleteFramebuffers)(GLsizei, const GLuint *);
++    void (GL_APIENTRY *glBindFramebuffer)(GLenum, GLuint);
++    void (GL_APIENTRY *glFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
++    void (GL_APIENTRY *glFramebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint);
++    GLenum (GL_APIENTRY *glCheckFramebufferStatus)(GLenum);
++    void (GL_APIENTRY *glGenTextures)(GLsizei, GLuint *);
++    void (GL_APIENTRY *glDeleteTextures)(GLsizei, const GLuint *);
++    void (GL_APIENTRY *glBindTexture)(GLenum, GLuint);
++    void (GL_APIENTRY *glTexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
++    void (GL_APIENTRY *glTexParameteri)(GLenum, GLenum, GLint);
++    void (GL_APIENTRY *glGenRenderbuffers)(GLsizei, GLuint *);
++    void (GL_APIENTRY *glDeleteRenderbuffers)(GLsizei, const GLuint *);
++    void (GL_APIENTRY *glBindRenderbuffer)(GLenum, GLuint);
++    void (GL_APIENTRY *glRenderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei);
++    GLuint (GL_APIENTRY *glCreateShader)(GLenum);
++    void (GL_APIENTRY *glShaderSource)(GLuint, GLsizei, const GLchar *const *, const GLint *);
++    void (GL_APIENTRY *glCompileShader)(GLuint);
++    void (GL_APIENTRY *glGetShaderiv)(GLuint, GLenum, GLint *);
++    void (GL_APIENTRY *glDeleteShader)(GLuint);
++    GLuint (GL_APIENTRY *glCreateProgram)(void);
++    void (GL_APIENTRY *glAttachShader)(GLuint, GLuint);
++    void (GL_APIENTRY *glBindAttribLocation)(GLuint, GLuint, const GLchar *);
++    void (GL_APIENTRY *glLinkProgram)(GLuint);
++    void (GL_APIENTRY *glGetProgramiv)(GLuint, GLenum, GLint *);
++    void (GL_APIENTRY *glDeleteProgram)(GLuint);
++    void (GL_APIENTRY *glUseProgram)(GLuint);
++    GLint (GL_APIENTRY *glGetUniformLocation)(GLuint, const GLchar *);
++    void (GL_APIENTRY *glUniform1i)(GLint, GLint);
++    void (GL_APIENTRY *glGenBuffers)(GLsizei, GLuint *);
++    void (GL_APIENTRY *glDeleteBuffers)(GLsizei, const GLuint *);
++    void (GL_APIENTRY *glBindBuffer)(GLenum, GLuint);
++    void (GL_APIENTRY *glBufferData)(GLenum, GLsizeiptr, const void *, GLenum);
++    void (GL_APIENTRY *glEnableVertexAttribArray)(GLuint);
++    void (GL_APIENTRY *glDisableVertexAttribArray)(GLuint);
++    void (GL_APIENTRY *glVertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *);
++    void (GL_APIENTRY *glGetVertexAttribiv)(GLuint, GLenum, GLint *);
++    void (GL_APIENTRY *glGetVertexAttribPointerv)(GLuint, GLenum, void **);
++    void (GL_APIENTRY *glViewport)(GLint, GLint, GLsizei, GLsizei);
++    void (GL_APIENTRY *glScissor)(GLint, GLint, GLsizei, GLsizei);
++    void (GL_APIENTRY *glEnable)(GLenum);
++    void (GL_APIENTRY *glDisable)(GLenum);
++    GLboolean (GL_APIENTRY *glIsEnabled)(GLenum);
++    void (GL_APIENTRY *glColorMask)(GLboolean, GLboolean, GLboolean, GLboolean);
++    void (GL_APIENTRY *glActiveTexture)(GLenum);
++    void (GL_APIENTRY *glDrawArrays)(GLenum, GLint, GLsizei);
++    void (GL_APIENTRY *glGetIntegerv)(GLenum, GLint *);
++    void (GL_APIENTRY *glGetBooleanv)(GLenum, GLboolean *);
++    const GLubyte *(GL_APIENTRY *glGetString)(GLenum);
++    void (GL_APIENTRY *glGenVertexArrays)(GLsizei, GLuint *);
++    void (GL_APIENTRY *glDeleteVertexArrays)(GLsizei, const GLuint *);
++    void (GL_APIENTRY *glBindVertexArray)(GLuint);
++    void (GL_APIENTRY *glBindSampler)(GLuint, GLuint);
++} KMSDRM_RotGL;
++
++static KMSDRM_RotGL rotgl;
++
++static SDL_bool KMSDRM_RotLoadGL(_THIS)
++{
++    if (!_this || !_this->egl_data) {
++        return SDL_FALSE;
++    }
++    if (rotgl.loaded) {
++        return SDL_TRUE;
++    }
++#define LOAD_REQ(fn) do { \
++    rotgl.fn = SDL_EGL_GetProcAddress(_this, #fn); \
++    if (!rotgl.fn) { return SDL_FALSE; } \
++} while (0)
++#define LOAD_OPT(fn) do { \
++    rotgl.fn = SDL_EGL_GetProcAddress(_this, #fn); \
++} while (0)
++
++    LOAD_REQ(glGenFramebuffers);
++    LOAD_REQ(glDeleteFramebuffers);
++    LOAD_REQ(glBindFramebuffer);
++    LOAD_REQ(glFramebufferTexture2D);
++    LOAD_REQ(glFramebufferRenderbuffer);
++    LOAD_REQ(glCheckFramebufferStatus);
++    LOAD_REQ(glGenTextures);
++    LOAD_REQ(glDeleteTextures);
++    LOAD_REQ(glBindTexture);
++    LOAD_REQ(glTexImage2D);
++    LOAD_REQ(glTexParameteri);
++    LOAD_REQ(glGenRenderbuffers);
++    LOAD_REQ(glDeleteRenderbuffers);
++    LOAD_REQ(glBindRenderbuffer);
++    LOAD_REQ(glRenderbufferStorage);
++    LOAD_REQ(glCreateShader);
++    LOAD_REQ(glShaderSource);
++    LOAD_REQ(glCompileShader);
++    LOAD_REQ(glGetShaderiv);
++    LOAD_REQ(glDeleteShader);
++    LOAD_REQ(glCreateProgram);
++    LOAD_REQ(glAttachShader);
++    LOAD_REQ(glBindAttribLocation);
++    LOAD_REQ(glLinkProgram);
++    LOAD_REQ(glGetProgramiv);
++    LOAD_REQ(glDeleteProgram);
++    LOAD_REQ(glUseProgram);
++    LOAD_REQ(glGetUniformLocation);
++    LOAD_REQ(glUniform1i);
++    LOAD_REQ(glGenBuffers);
++    LOAD_REQ(glDeleteBuffers);
++    LOAD_REQ(glBindBuffer);
++    LOAD_REQ(glBufferData);
++    LOAD_REQ(glEnableVertexAttribArray);
++    LOAD_REQ(glDisableVertexAttribArray);
++    LOAD_REQ(glVertexAttribPointer);
++    LOAD_REQ(glGetVertexAttribiv);
++    LOAD_REQ(glGetVertexAttribPointerv);
++    LOAD_REQ(glViewport);
++    LOAD_REQ(glScissor);
++    LOAD_REQ(glEnable);
++    LOAD_REQ(glDisable);
++    LOAD_REQ(glIsEnabled);
++    LOAD_REQ(glColorMask);
++    LOAD_REQ(glActiveTexture);
++    LOAD_REQ(glDrawArrays);
++    LOAD_REQ(glGetIntegerv);
++    LOAD_REQ(glGetBooleanv);
++    LOAD_REQ(glGetString);
++
++    LOAD_OPT(glGenVertexArrays);
++    LOAD_OPT(glDeleteVertexArrays);
++    LOAD_OPT(glBindVertexArray);
++    LOAD_OPT(glBindSampler);
++
++#undef LOAD_REQ
++#undef LOAD_OPT
++    rotgl.loaded = SDL_TRUE;
++    return SDL_TRUE;
++}
++
++static void GL_APIENTRY KMSDRM_Rot_glBindFramebuffer(GLenum target, GLuint framebuffer)
++{
++    if (framebuffer == 0) {
++        unsigned int fbo = SDL_KMSDRM_GetActiveRotateFBO();
++        if (fbo != 0) {
++            framebuffer = (GLuint)fbo;
++        }
++    }
++    if (rotgl.glBindFramebuffer) {
++        rotgl.glBindFramebuffer(target, framebuffer);
++    }
++}
++
++static void GL_APIENTRY KMSDRM_Rot_glGetIntegerv(GLenum pname, GLint *params)
++{
++    if (!rotgl.glGetIntegerv) {
++        return;
++    }
++    rotgl.glGetIntegerv(pname, params);
++    if (params && (pname == GL_FRAMEBUFFER_BINDING || pname == GL_READ_FRAMEBUFFER_BINDING)) {
++        unsigned int fbo = SDL_KMSDRM_GetActiveRotateFBO();
++        if (fbo != 0 && (GLuint)(*params) == (GLuint)fbo) {
++            *params = 0;
++        }
++    }
++}
++
++static SDL_bool KMSDRM_ContextIsGLES3(void)
++{
++    const char *ver;
++    if (!rotgl.glGetString) {
++        return SDL_FALSE;
++    }
++    ver = (const char *)rotgl.glGetString(GL_VERSION);
++    if (!ver) {
++        return SDL_FALSE;
++    }
++    if (SDL_strstr(ver, "OpenGL ES 3.") || SDL_strstr(ver, "OpenGL ES 3 ")) {
++        return SDL_TRUE;
++    }
++    return SDL_FALSE;
++}
++
++static GLuint KMSDRM_RotCompileShader(GLenum type, const char *src)
++{
++    GLuint s = rotgl.glCreateShader(type);
++    GLint ok = 0;
++    if (!s) {
++        return 0;
++    }
++    rotgl.glShaderSource(s, 1, &src, NULL);
++    rotgl.glCompileShader(s);
++    rotgl.glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
++    if (!ok) {
++        rotgl.glDeleteShader(s);
++        return 0;
++    }
++    return s;
++}
++
++static GLuint KMSDRM_RotCreateProgram(void)
++{
++    static const char *vs_src =
++        "attribute vec2 a_pos;\n"
++        "attribute vec2 a_uv;\n"
++        "varying vec2 v_uv;\n"
++        "void main() { v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }\n";
++    static const char *fs_src =
++        "precision mediump float;\n"
++        "uniform sampler2D u_tex;\n"
++        "varying vec2 v_uv;\n"
++        "void main() { gl_FragColor = texture2D(u_tex, v_uv); }\n";
++    GLuint vs = KMSDRM_RotCompileShader(GL_VERTEX_SHADER, vs_src);
++    GLuint fs = KMSDRM_RotCompileShader(GL_FRAGMENT_SHADER, fs_src);
++    GLuint prog;
++    GLint ok = 0;
++    if (!vs || !fs) {
++        if (vs) rotgl.glDeleteShader(vs);
++        if (fs) rotgl.glDeleteShader(fs);
++        return 0;
++    }
++    prog = rotgl.glCreateProgram();
++    if (!prog) {
++        rotgl.glDeleteShader(vs);
++        rotgl.glDeleteShader(fs);
++        return 0;
++    }
++    rotgl.glAttachShader(prog, vs);
++    rotgl.glAttachShader(prog, fs);
++    rotgl.glBindAttribLocation(prog, 0, "a_pos");
++    rotgl.glBindAttribLocation(prog, 1, "a_uv");
++    rotgl.glLinkProgram(prog);
++    rotgl.glDeleteShader(vs);
++    rotgl.glDeleteShader(fs);
++    rotgl.glGetProgramiv(prog, GL_LINK_STATUS, &ok);
++    if (!ok) {
++        rotgl.glDeleteProgram(prog);
++        return 0;
++    }
++    return prog;
++}
++
++static void KMSDRM_RotDeleteGLResources(SDL_WindowData *windata, SDL_bool gl_alive)
++{
++    if (gl_alive && rotgl.loaded) {
++        if (windata->rot_vao && rotgl.glDeleteVertexArrays) {
++            GLuint v = (GLuint)windata->rot_vao;
++            rotgl.glDeleteVertexArrays(1, &v);
++        }
++        if (windata->rot_vbo) {
++            GLuint v = (GLuint)windata->rot_vbo;
++            rotgl.glDeleteBuffers(1, &v);
++        }
++        if (windata->rot_prog) {
++            rotgl.glDeleteProgram((GLuint)windata->rot_prog);
++        }
++        if (windata->rot_depth_rb) {
++            GLuint v = (GLuint)windata->rot_depth_rb;
++            rotgl.glDeleteRenderbuffers(1, &v);
++        }
++        if (windata->rot_color_tex) {
++            GLuint v = (GLuint)windata->rot_color_tex;
++            rotgl.glDeleteTextures(1, &v);
++        }
++        if (windata->rot_fbo) {
++            GLuint v = (GLuint)windata->rot_fbo;
++            rotgl.glDeleteFramebuffers(1, &v);
++        }
++    }
++    if (tls_rot_fbo == windata->rot_fbo) {
++        tls_rot_fbo = 0;
++    }
++    windata->rot_ctx = EGL_NO_CONTEXT;
++    windata->rot_fbo = 0;
++    windata->rot_color_tex = 0;
++    windata->rot_depth_rb = 0;
++    windata->rot_prog = 0;
++    windata->rot_vbo = 0;
++    windata->rot_vao = 0;
++    windata->rot_has_vao = SDL_FALSE;
++}
++
++void KMSDRM_RotateCleanupWindow(_THIS, SDL_WindowData *windata)
++{
++    SDL_bool gl_alive = SDL_FALSE;
++    if (!windata) {
++        return;
++    }
++    if (windata->rot_ctx != EGL_NO_CONTEXT &&
++        (EGLContext)SDL_GL_GetCurrentContext() == windata->rot_ctx) {
++        gl_alive = SDL_TRUE;
++    }
++    KMSDRM_RotDeleteGLResources(windata, gl_alive);
++}
++
++static SDL_bool KMSDRM_RotateEnsureAndBind(_THIS, SDL_Window *window)
++{
++    SDL_WindowData *windata = window ? (SDL_WindowData *)window->driverdata : NULL;
++    EGLContext cur_ctx;
++    GLint prev_fbo = 0, prev_tex = 0, prev_rb = 0, prev_vbo = 0, prev_vao = 0, prev_prog = 0;
++    GLuint fbo = 0, tex = 0, rb = 0, prog = 0, vbo = 0, vao = 0;
++    SDL_bool is_gles3 = SDL_FALSE;
++    GLfloat verts[16];
++    GLenum status;
++
++    if (!windata || windata->rot_deg == 0 || windata->rot_log_w <= 0 || windata->rot_log_h <= 0) {
++        return SDL_FALSE;
++    }
++    if (!_this || !_this->egl_data) {
++        return SDL_FALSE;
++    }
++    cur_ctx = (EGLContext)SDL_GL_GetCurrentContext();
++    if (cur_ctx == EGL_NO_CONTEXT) {
++        return SDL_FALSE;
++    }
++    if (!KMSDRM_RotLoadGL(_this)) {
++        return SDL_FALSE;
++    }
++
++    if (windata->rot_fbo && windata->rot_ctx == cur_ctx) {
++        tls_rot_fbo = windata->rot_fbo;
++        tls_in_rot_blit = 1;
++        rotgl.glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
++        if (prev_fbo == 0) {
++            rotgl.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)windata->rot_fbo);
++        }
++        tls_in_rot_blit = 0;
++        return SDL_TRUE;
++    }
++
++    if (windata->rot_fbo) {
++        KMSDRM_RotDeleteGLResources(windata, SDL_FALSE);
++    }
++
++    tls_in_rot_blit = 1;
++    is_gles3 = KMSDRM_ContextIsGLES3();
++
++    rotgl.glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
++    rotgl.glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
++    rotgl.glGetIntegerv(GL_RENDERBUFFER_BINDING, &prev_rb);
++    rotgl.glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_vbo);
++    rotgl.glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
++    if (is_gles3 && rotgl.glGenVertexArrays && rotgl.glDeleteVertexArrays && rotgl.glBindVertexArray) {
++        rotgl.glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prev_vao);
++    }
++
++    rotgl.glGenFramebuffers(1, &fbo);
++    rotgl.glGenTextures(1, &tex);
++    rotgl.glGenRenderbuffers(1, &rb);
++    if (!fbo || !tex || !rb) {
++        goto fail;
++    }
++
++    rotgl.glBindTexture(GL_TEXTURE_2D, tex);
++    rotgl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++    rotgl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    rotgl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    rotgl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    rotgl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, windata->rot_log_w, windata->rot_log_h, 0,
++                       GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++
++    rotgl.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++    rotgl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
++
++    rotgl.glBindRenderbuffer(GL_RENDERBUFFER, rb);
++    rotgl.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, windata->rot_log_w, windata->rot_log_h);
++    rotgl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb);
++    rotgl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rb);
++    status = rotgl.glCheckFramebufferStatus(GL_FRAMEBUFFER);
++    if (status != GL_FRAMEBUFFER_COMPLETE) {
++        rotgl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
++        rotgl.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, windata->rot_log_w, windata->rot_log_h);
++        rotgl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb);
++        status = rotgl.glCheckFramebufferStatus(GL_FRAMEBUFFER);
++    }
++    if (status != GL_FRAMEBUFFER_COMPLETE) {
++        goto fail;
++    }
++
++    prog = KMSDRM_RotCreateProgram();
++    if (!prog) {
++        goto fail;
++    }
++    rotgl.glUseProgram(prog);
++    rotgl.glUniform1i(rotgl.glGetUniformLocation(prog, "u_tex"), 0);
++
++    if (windata->rot_deg == 270) {
++        const GLfloat v270[16] = {
++            -1.0f, -1.0f, 0.0f, 1.0f,
++             1.0f, -1.0f, 0.0f, 0.0f,
++            -1.0f,  1.0f, 1.0f, 1.0f,
++             1.0f,  1.0f, 1.0f, 0.0f
++        };
++        SDL_memcpy(verts, v270, sizeof(verts));
++    } else if (windata->rot_deg == 90) {
++        const GLfloat v90[16] = {
++            -1.0f, -1.0f, 1.0f, 0.0f,
++             1.0f, -1.0f, 1.0f, 1.0f,
++            -1.0f,  1.0f, 0.0f, 0.0f,
++             1.0f,  1.0f, 0.0f, 1.0f
++        };
++        SDL_memcpy(verts, v90, sizeof(verts));
++    } else {
++        const GLfloat v180[16] = {
++            -1.0f, -1.0f, 1.0f, 1.0f,
++             1.0f, -1.0f, 0.0f, 1.0f,
++            -1.0f,  1.0f, 1.0f, 0.0f,
++             1.0f,  1.0f, 0.0f, 0.0f
++        };
++        SDL_memcpy(verts, v180, sizeof(verts));
++    }
++
++    rotgl.glGenBuffers(1, &vbo);
++    if (!vbo) {
++        goto fail;
++    }
++    rotgl.glBindBuffer(GL_ARRAY_BUFFER, vbo);
++    rotgl.glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
++
++    if (is_gles3 && rotgl.glGenVertexArrays && rotgl.glDeleteVertexArrays && rotgl.glBindVertexArray) {
++        rotgl.glGenVertexArrays(1, &vao);
++        if (vao) {
++            rotgl.glBindVertexArray(vao);
++            rotgl.glBindBuffer(GL_ARRAY_BUFFER, vbo);
++            rotgl.glEnableVertexAttribArray(0);
++            rotgl.glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (const void *)0);
++            rotgl.glEnableVertexAttribArray(1);
++            rotgl.glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (const void *)(2 * sizeof(GLfloat)));
++            windata->rot_has_vao = SDL_TRUE;
++        }
++    } else {
++        windata->rot_has_vao = SDL_FALSE;
++    }
++
++    /* Restore prior state cleanly */
++    if (is_gles3 && rotgl.glBindVertexArray) {
++        rotgl.glBindVertexArray((GLuint)prev_vao);
++    }
++    rotgl.glUseProgram((GLuint)prev_prog);
++    rotgl.glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_vbo);
++    rotgl.glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)prev_rb);
++    rotgl.glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
++
++    windata->rot_ctx = cur_ctx;
++    windata->rot_fbo = (unsigned int)fbo;
++    windata->rot_color_tex = (unsigned int)tex;
++    windata->rot_depth_rb = (unsigned int)rb;
++    windata->rot_prog = (unsigned int)prog;
++    windata->rot_vbo = (unsigned int)vbo;
++    windata->rot_vao = (unsigned int)vao;
++    tls_rot_fbo = windata->rot_fbo;
++
++    if (prev_fbo == 0) {
++        rotgl.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++        rotgl.glViewport(0, 0, windata->rot_log_w, windata->rot_log_h);
++        rotgl.glScissor(0, 0, windata->rot_log_w, windata->rot_log_h);
++    } else {
++        rotgl.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fbo);
++    }
++
++    tls_in_rot_blit = 0;
++    return SDL_TRUE;
++
++fail:
++    if (is_gles3 && rotgl.glBindVertexArray) {
++        rotgl.glBindVertexArray((GLuint)prev_vao);
++    }
++    rotgl.glUseProgram((GLuint)prev_prog);
++    rotgl.glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_vbo);
++    rotgl.glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)prev_rb);
++    rotgl.glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
++    rotgl.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fbo);
++    if (vao && rotgl.glDeleteVertexArrays) rotgl.glDeleteVertexArrays(1, &vao);
++    if (vbo) rotgl.glDeleteBuffers(1, &vbo);
++    if (prog) rotgl.glDeleteProgram(prog);
++    if (rb) rotgl.glDeleteRenderbuffers(1, &rb);
++    if (tex) rotgl.glDeleteTextures(1, &tex);
++    if (fbo) rotgl.glDeleteFramebuffers(1, &fbo);
++    tls_in_rot_blit = 0;
++    return SDL_FALSE;
++}
++
++static void KMSDRM_RotateBlitToScreen(_THIS, SDL_Window *window)
++{
++    SDL_WindowData *windata = window ? (SDL_WindowData *)window->driverdata : NULL;
++    GLint prev_draw_fbo = 0, prev_read_fbo = 0, prev_prog = 0;
++    GLint prev_vp[4] = { 0 }, prev_scissor[4] = { 0 };
++    GLint prev_active_tex = GL_TEXTURE0, prev_tex0 = 0, prev_sampler0 = 0;
++    GLint prev_vbo = 0, prev_vao = 0;
++    GLboolean prev_scissor_test = GL_FALSE, prev_blend = GL_FALSE;
++    GLboolean prev_depth = GL_FALSE, prev_stencil = GL_FALSE;
++    GLboolean prev_cull = GL_FALSE, prev_dither = GL_FALSE;
++    GLboolean prev_cmask[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
++    GLint a_en[2] = { 0, 0 }, a_sz[2] = { 4, 4 }, a_ty[2] = { GL_FLOAT, GL_FLOAT };
++    GLint a_norm[2] = { 0, 0 }, a_stride[2] = { 0, 0 }, a_buf[2] = { 0, 0 };
++    void *a_ptr[2] = { NULL, NULL };
++    SDL_bool is_gles3 = SDL_FALSE;
++
++    if (!windata || windata->rot_deg == 0) {
++        return;
++    }
++    if (!KMSDRM_RotateEnsureAndBind(_this, window)) {
++        return;
++    }
++
++    tls_in_rot_blit = 1;
++    is_gles3 = KMSDRM_ContextIsGLES3();
++
++    rotgl.glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_draw_fbo);
++    if (is_gles3) {
++        rotgl.glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo);
++    }
++    rotgl.glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
++    rotgl.glGetIntegerv(GL_VIEWPORT, prev_vp);
++    rotgl.glGetIntegerv(GL_SCISSOR_BOX, prev_scissor);
++    prev_scissor_test = rotgl.glIsEnabled(GL_SCISSOR_TEST);
++    prev_blend = rotgl.glIsEnabled(GL_BLEND);
++    prev_depth = rotgl.glIsEnabled(GL_DEPTH_TEST);
++    prev_stencil = rotgl.glIsEnabled(GL_STENCIL_TEST);
++    prev_cull = rotgl.glIsEnabled(GL_CULL_FACE);
++    prev_dither = rotgl.glIsEnabled(GL_DITHER);
++    rotgl.glGetBooleanv(GL_COLOR_WRITEMASK, prev_cmask);
++    rotgl.glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active_tex);
++    rotgl.glActiveTexture(GL_TEXTURE0);
++    rotgl.glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex0);
++    if (is_gles3 && rotgl.glBindSampler) {
++        rotgl.glGetIntegerv(GL_SAMPLER_BINDING, &prev_sampler0);
++    }
++    rotgl.glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_vbo);
++
++    if (windata->rot_has_vao && rotgl.glBindVertexArray) {
++        rotgl.glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prev_vao);
++    } else {
++        int k;
++        for (k = 0; k < 2; k++) {
++            rotgl.glGetVertexAttribiv(k, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &a_en[k]);
++            rotgl.glGetVertexAttribiv(k, GL_VERTEX_ATTRIB_ARRAY_SIZE, &a_sz[k]);
++            rotgl.glGetVertexAttribiv(k, GL_VERTEX_ATTRIB_ARRAY_TYPE, &a_ty[k]);
++            rotgl.glGetVertexAttribiv(k, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &a_norm[k]);
++            rotgl.glGetVertexAttribiv(k, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &a_stride[k]);
++            rotgl.glGetVertexAttribiv(k, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &a_buf[k]);
++            rotgl.glGetVertexAttribPointerv(k, GL_VERTEX_ATTRIB_ARRAY_POINTER, &a_ptr[k]);
++        }
++    }
++
++    rotgl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    rotgl.glViewport(0, 0, windata->rot_phys_w, windata->rot_phys_h);
++    rotgl.glDisable(GL_SCISSOR_TEST);
++    rotgl.glDisable(GL_BLEND);
++    rotgl.glDisable(GL_DEPTH_TEST);
++    rotgl.glDisable(GL_STENCIL_TEST);
++    rotgl.glDisable(GL_CULL_FACE);
++    rotgl.glDisable(GL_DITHER);
++    rotgl.glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++
++    rotgl.glUseProgram((GLuint)windata->rot_prog);
++    rotgl.glBindTexture(GL_TEXTURE_2D, (GLuint)windata->rot_color_tex);
++    if (is_gles3 && rotgl.glBindSampler) {
++        rotgl.glBindSampler(0, 0);
++    }
++
++    if (windata->rot_has_vao && rotgl.glBindVertexArray) {
++        rotgl.glBindVertexArray((GLuint)windata->rot_vao);
++    } else {
++        rotgl.glBindBuffer(GL_ARRAY_BUFFER, (GLuint)windata->rot_vbo);
++        rotgl.glEnableVertexAttribArray(0);
++        rotgl.glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (const void *)0);
++        rotgl.glEnableVertexAttribArray(1);
++        rotgl.glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), (const void *)(2 * sizeof(GLfloat)));
++    }
++
++    rotgl.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++
++    if (windata->rot_has_vao && rotgl.glBindVertexArray) {
++        rotgl.glBindVertexArray((GLuint)prev_vao);
++    } else {
++        int k;
++        for (k = 0; k < 2; k++) {
++            rotgl.glBindBuffer(GL_ARRAY_BUFFER, (GLuint)a_buf[k]);
++            rotgl.glVertexAttribPointer(k, a_sz[k], (GLenum)a_ty[k], (GLboolean)a_norm[k], a_stride[k], a_ptr[k]);
++            if (a_en[k]) {
++                rotgl.glEnableVertexAttribArray(k);
++            } else {
++                rotgl.glDisableVertexAttribArray(k);
++            }
++        }
++    }
++
++    rotgl.glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_vbo);
++    if (is_gles3 && rotgl.glBindSampler) {
++        rotgl.glBindSampler(0, (GLuint)prev_sampler0);
++    }
++    rotgl.glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex0);
++    rotgl.glActiveTexture((GLenum)prev_active_tex);
++    rotgl.glColorMask(prev_cmask[0], prev_cmask[1], prev_cmask[2], prev_cmask[3]);
++    if (prev_dither) rotgl.glEnable(GL_DITHER);
++    if (prev_cull) rotgl.glEnable(GL_CULL_FACE);
++    if (prev_stencil) rotgl.glEnable(GL_STENCIL_TEST);
++    if (prev_depth) rotgl.glEnable(GL_DEPTH_TEST);
++    if (prev_blend) rotgl.glEnable(GL_BLEND);
++    if (prev_scissor_test) rotgl.glEnable(GL_SCISSOR_TEST);
++    rotgl.glScissor(prev_scissor[0], prev_scissor[1], prev_scissor[2], prev_scissor[3]);
++    rotgl.glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
++    rotgl.glUseProgram((GLuint)prev_prog);
++
++    if (is_gles3) {
++        rotgl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prev_draw_fbo ? (GLuint)prev_draw_fbo : (GLuint)windata->rot_fbo);
++        rotgl.glBindFramebuffer(GL_READ_FRAMEBUFFER, prev_read_fbo ? (GLuint)prev_read_fbo : (GLuint)windata->rot_fbo);
++    } else {
++        rotgl.glBindFramebuffer(GL_FRAMEBUFFER, prev_draw_fbo ? (GLuint)prev_draw_fbo : (GLuint)windata->rot_fbo);
++    }
++
++    tls_rot_fbo = windata->rot_fbo;
++    tls_in_rot_blit = 0;
++}
++
+ /* EGL implementation of SDL OpenGL support */
+ 
+ void KMSDRM_GLES_DefaultProfileConfig(_THIS, int *mask, int *major, int *minor)
+@@ -68,7 +712,38 @@
+        so we manually unload the library whenever we want. */
+ }
+ 
+-SDL_EGL_CreateContext_impl(KMSDRM)
++void *KMSDRM_GLES_GetProcAddress(_THIS, const char *proc)
++{
++    if (proc && KMSDRM_GetRotateDegrees() != 0) {
++        if (SDL_strcmp(proc, "glBindFramebuffer") == 0 ||
++            SDL_strcmp(proc, "glBindFramebufferOES") == 0) {
++            if (!rotgl.glBindFramebuffer) {
++                rotgl.glBindFramebuffer = SDL_EGL_GetProcAddress(_this, proc);
++            }
++            if (rotgl.glBindFramebuffer) {
++                return (void *)KMSDRM_Rot_glBindFramebuffer;
++            }
++        } else if (SDL_strcmp(proc, "glGetIntegerv") == 0) {
++            if (!rotgl.glGetIntegerv) {
++                rotgl.glGetIntegerv = SDL_EGL_GetProcAddress(_this, "glGetIntegerv");
++            }
++            if (rotgl.glGetIntegerv) {
++                return (void *)KMSDRM_Rot_glGetIntegerv;
++            }
++        }
++    }
++    return SDL_EGL_GetProcAddress(_this, proc);
++}
++
++SDL_GLContext KMSDRM_GLES_CreateContext(_THIS, SDL_Window *window)
++{
++    SDL_WindowData *windata = window ? (SDL_WindowData *)window->driverdata : NULL;
++    SDL_GLContext ctx = SDL_EGL_CreateContext(_this, windata ? windata->egl_surface : EGL_NO_SURFACE);
++    if (ctx && windata && windata->rot_deg != 0) {
++        KMSDRM_RotateEnsureAndBind(_this, window);
++    }
++    return ctx;
++}
+ 
+     int KMSDRM_GLES_SetSwapInterval(_THIS, int interval)
+ {
+@@ -125,6 +800,9 @@
+ 
+     windata->bo = windata->next_bo;
+ 
++    /* Banana: rotate logical FBO into physical backbuffer before swapping */
++    KMSDRM_RotateBlitToScreen(_this, window);
++
+     /* Mark a buffer to become the next front buffer.
+        This won't happen until pagelip completes. */
+     if (!(_this->egl_data->eglSwapBuffers(_this->egl_data->egl_display,
+@@ -207,7 +885,60 @@
+     return 1;
+ }
+ 
+-SDL_EGL_MakeCurrent_impl(KMSDRM)
++int KMSDRM_GLES_MakeCurrent(_THIS, SDL_Window *window, SDL_GLContext context)
++{
++    int ret = SDL_EGL_MakeCurrent(_this, window ? ((SDL_WindowData *)window->driverdata)->egl_surface : EGL_NO_SURFACE, context);
++    if (ret == 0) {
++        if (!window || !context) {
++            tls_rot_fbo = 0;
++        } else {
++            SDL_WindowData *windata = (SDL_WindowData *)window->driverdata;
++            if (windata && windata->rot_deg != 0) {
++                KMSDRM_RotateEnsureAndBind(_this, window);
++            } else {
++                tls_rot_fbo = 0;
++            }
++        }
++    }
++    return ret;
++}
++
++void KMSDRM_GLES_DeleteContext(_THIS, SDL_GLContext context)
++{
++    SDL_VideoData *viddata = _this ? (SDL_VideoData *)_this->driverdata : NULL;
++    if (viddata) {
++        int i;
++        for (i = 0; i < viddata->num_windows; i++) {
++            SDL_WindowData *wd = (SDL_WindowData *)viddata->windows[i]->driverdata;
++            if (wd && wd->rot_ctx == (EGLContext)context) {
++                SDL_bool alive = ((EGLContext)SDL_GL_GetCurrentContext() == (EGLContext)context);
++                KMSDRM_RotDeleteGLResources(wd, alive);
++            }
++        }
++    }
++    tls_rot_fbo = 0;
++    SDL_EGL_DeleteContext(_this, context);
++}
++
++void KMSDRM_GLES_GetDrawableSize(_THIS, SDL_Window *window, int *w, int *h)
++{
++    SDL_WindowData *windata = window ? (SDL_WindowData *)window->driverdata : NULL;
++    if (windata && windata->rot_deg != 0 && windata->rot_log_w > 0 && windata->rot_log_h > 0) {
++        if (w) {
++            *w = windata->rot_log_w;
++        }
++        if (h) {
++            *h = windata->rot_log_h;
++        }
++        return;
++    }
++    if (w) {
++        *w = window ? window->w : 0;
++    }
++    if (h) {
++        *h = window ? window->h : 0;
++    }
++}
+ 
+ #endif /* SDL_VIDEO_DRIVER_KMSDRM */
+ 
+--- a/src/video/kmsdrm/SDL_kmsdrmvideo.h
++++ b/src/video/kmsdrm/SDL_kmsdrmvideo.h
+@@ -137,6 +137,21 @@
+ 
+     EGLSurface egl_surface;
+     SDL_bool egl_surface_dirty;
++
++    /* Banana: optional KMSDRM display rotation via SDL_KMSDRM_ROTATE */
++    int rot_deg;
++    int rot_log_w;
++    int rot_log_h;
++    int rot_phys_w;
++    int rot_phys_h;
++    EGLContext rot_ctx;
++    unsigned int rot_fbo;
++    unsigned int rot_color_tex;
++    unsigned int rot_depth_rb;
++    unsigned int rot_prog;
++    unsigned int rot_vbo;
++    unsigned int rot_vao;
++    SDL_bool rot_has_vao;
+ } SDL_WindowData;
+ 
+ typedef struct KMSDRM_FBInfo
+@@ -150,6 +165,9 @@
+ KMSDRM_FBInfo *KMSDRM_FBFromBO(_THIS, struct gbm_bo *bo);
+ KMSDRM_FBInfo *KMSDRM_FBFromBO2(_THIS, struct gbm_bo *bo, int w, int h);
+ SDL_bool KMSDRM_WaitPageflip(_THIS, SDL_WindowData *windata);
++int KMSDRM_GetRotateDegrees(void);
++void KMSDRM_RotateCleanupWindow(_THIS, SDL_WindowData *windata);
++__attribute__((visibility("default"))) unsigned int SDLCALL SDL_KMSDRM_GetActiveRotateFBO(void);
+ 
+ /****************************************************************************/
+ /* SDL_VideoDevice functions declaration                                    */
+--- a/src/video/kmsdrm/SDL_kmsdrmvideo.c
++++ b/src/video/kmsdrm/SDL_kmsdrmvideo.c
+@@ -58,6 +58,18 @@
+ static SDL_bool moderndri = SDL_TRUE;
+ #endif
+ 
++int KMSDRM_GetRotateDegrees(void)
++{
++    const char *env = SDL_getenv("SDL_KMSDRM_ROTATE");
++    int deg = (env && *env) ? SDL_atoi(env) : 0;
++    return (deg == 90 || deg == 180 || deg == 270) ? deg : 0;
++}
++
++static SDL_bool kmsdrm_rot_swaps_wh(int deg)
++{
++    return (deg == 90 || deg == 270) ? SDL_TRUE : SDL_FALSE;
++}
++
+ static char kmsdrm_dri_path[16];
+ static int kmsdrm_dri_pathsize = 0;
+ static char kmsdrm_dri_devname[8];
+@@ -289,6 +301,7 @@
+     device->GL_GetSwapInterval = KMSDRM_GLES_GetSwapInterval;
+     device->GL_SwapWindow = KMSDRM_GLES_SwapWindow;
+     device->GL_DeleteContext = KMSDRM_GLES_DeleteContext;
++    device->GL_GetDrawableSize = KMSDRM_GLES_GetDrawableSize;
+     device->GL_DefaultProfileConfig = KMSDRM_GLES_DefaultProfileConfig;
+ 
+ #ifdef SDL_VIDEO_VULKAN
+@@ -897,9 +910,12 @@
+ 
+     modedata->mode_index = mode_index;
+ 
+-    display.driverdata = dispdata;
+-    display.desktop_mode.w = dispdata->mode.hdisplay;
+-    display.desktop_mode.h = dispdata->mode.vdisplay;
++    {
++        SDL_bool swap_wh = kmsdrm_rot_swaps_wh(KMSDRM_GetRotateDegrees());
++        display.driverdata = dispdata;
++        display.desktop_mode.w = swap_wh ? dispdata->mode.vdisplay : dispdata->mode.hdisplay;
++        display.desktop_mode.h = swap_wh ? dispdata->mode.hdisplay : dispdata->mode.vdisplay;
++    }
+     display.desktop_mode.refresh_rate = dispdata->mode.vrefresh;
+     display.desktop_mode.format = SDL_PIXELFORMAT_ARGB8888;
+     display.desktop_mode.driverdata = modedata;
+@@ -1136,6 +1152,8 @@
+     /* Destroy the EGL surface */
+     /***************************/
+ 
++    KMSDRM_RotateCleanupWindow(_this, windata);
++
+     SDL_EGL_MakeCurrent(_this, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+ 
+     if (windata->egl_surface != EGL_NO_SURFACE) {
+@@ -1201,7 +1219,12 @@
+        or SetWindowFullscreen, send a fake event for now since the actual
+        recreation is deferred */
+     KMSDRM_GetModeToSet(window, &mode);
+-    SDL_SendWindowEvent(window, SDL_WINDOWEVENT_RESIZED, mode.hdisplay, mode.vdisplay);
++    {
++        SDL_bool swap_wh = kmsdrm_rot_swaps_wh(KMSDRM_GetRotateDegrees());
++        int log_w = swap_wh ? mode.vdisplay : mode.hdisplay;
++        int log_h = swap_wh ? mode.hdisplay : mode.vdisplay;
++        SDL_SendWindowEvent(window, SDL_WINDOWEVENT_RESIZED, log_w, log_h);
++    }
+ }
+ 
+ /* This determines the size of the fb, which comes from the GBM surface
+@@ -1219,6 +1242,8 @@
+     EGLContext egl_context;
+ 
+     int ret = 0;
++    int rot_deg;
++    int log_w, log_h;
+ 
+     /* If the current window already has surfaces, destroy them before creating other. */
+     if (windata->gs) {
+@@ -1236,11 +1261,21 @@
+        mode that's set in sync with what SDL_video.c thinks is set */
+     KMSDRM_GetModeToSet(window, &dispdata->mode);
+ 
+-    display->current_mode.w = dispdata->mode.hdisplay;
+-    display->current_mode.h = dispdata->mode.vdisplay;
++    rot_deg = KMSDRM_GetRotateDegrees();
++    log_w = kmsdrm_rot_swaps_wh(rot_deg) ? dispdata->mode.vdisplay : dispdata->mode.hdisplay;
++    log_h = kmsdrm_rot_swaps_wh(rot_deg) ? dispdata->mode.hdisplay : dispdata->mode.vdisplay;
++
++    display->current_mode.w = log_w;
++    display->current_mode.h = log_h;
+     display->current_mode.refresh_rate = dispdata->mode.vrefresh;
+     display->current_mode.format = SDL_PIXELFORMAT_ARGB8888;
+ 
++    windata->rot_deg = rot_deg;
++    windata->rot_phys_w = dispdata->mode.hdisplay;
++    windata->rot_phys_h = dispdata->mode.vdisplay;
++    windata->rot_log_w = log_w;
++    windata->rot_log_h = log_h;
++
+     windata->gs = KMSDRM_gbm_surface_create(viddata->gbm_dev,
+                                             dispdata->mode.hdisplay, dispdata->mode.vdisplay,
+                                             surface_fmt, surface_flags);
+@@ -1265,8 +1300,7 @@
+     egl_context = (EGLContext)SDL_GL_GetCurrentContext();
+     ret = SDL_EGL_MakeCurrent(_this, windata->egl_surface, egl_context);
+ 
+-    SDL_SendWindowEvent(window, SDL_WINDOWEVENT_RESIZED,
+-                        dispdata->mode.hdisplay, dispdata->mode.vdisplay);
++    SDL_SendWindowEvent(window, SDL_WINDOWEVENT_RESIZED, log_w, log_h);
+ 
+     windata->egl_surface_dirty = SDL_FALSE;
+ 
+@@ -1374,6 +1408,7 @@
+     SDL_DisplayData *dispdata = display->driverdata;
+     drmModeConnector *conn = dispdata->connector;
+     SDL_DisplayMode mode;
++    SDL_bool swap_wh = kmsdrm_rot_swaps_wh(KMSDRM_GetRotateDegrees());
+     int i;
+ 
+     for (i = 0; i < conn->count_modes; i++) {
+@@ -1383,8 +1418,8 @@
+             modedata->mode_index = i;
+         }
+ 
+-        mode.w = conn->modes[i].hdisplay;
+-        mode.h = conn->modes[i].vdisplay;
++        mode.w = swap_wh ? conn->modes[i].vdisplay : conn->modes[i].hdisplay;
++        mode.h = swap_wh ? conn->modes[i].hdisplay : conn->modes[i].vdisplay;
+         mode.refresh_rate = conn->modes[i].vrefresh;
+         mode.format = SDL_PIXELFORMAT_ARGB8888;
+         mode.driverdata = modedata;

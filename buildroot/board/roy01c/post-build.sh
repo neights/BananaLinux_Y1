@@ -4,9 +4,9 @@ set -e
 T=$1
 HERE=$(cd "$(dirname "$0")" && pwd)
 
-sh "$HERE/../rgds/post-build.sh" "$T" "${2:-roy01c}"
-
 chmod 0755 "$T/usr/libexec/banana/board" "$T/usr/libexec/banana/run-"* "$T/usr/libexec/banana/firstboot" 2>/dev/null || true
+
+sh "$HERE/../rgds/post-build.sh" "$T" "${2:-roy01c}"
 
 mkdir -p "$T/etc/modprobe.d" "$T/etc/banana"
 printf 'blacklist bifrost_kbase\n' > "$T/etc/modprobe.d/banana-gpu.conf"
