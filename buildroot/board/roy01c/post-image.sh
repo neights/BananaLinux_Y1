@@ -3,9 +3,16 @@
 set -e
 BOARD=${2:-roy01c}
 HERE=$(cd "$(dirname "$0")" && pwd)
-BOOTLOADER_DIR="/mnt/hgfs/sdb3/home/ice/3562/rocknix-latest/projects/ROCKNIX/devices/RK3562/bootloader"
+PREBUILT_KERNEL_DIR="${ROY01C_PREBUILT_KERNEL_DIR:-$HERE/prebuilt/kernel}"
+BOOTLOADER_DIR="${ROY01C_BOOTLOADER_DIR:-$HERE/prebuilt/bootloader}"
 
 cd "$BINARIES_DIR"
+if [ ! -f "$BINARIES_DIR/Image" ] && [ -f "$PREBUILT_KERNEL_DIR/Image" ]; then
+    cp -f "$PREBUILT_KERNEL_DIR/Image" "$BINARIES_DIR/Image"
+fi
+if [ ! -f "$BINARIES_DIR/rk3562-roy01c.dtb" ] && [ -f "$PREBUILT_KERNEL_DIR/rk3562-roy01c.dtb" ]; then
+    cp -f "$PREBUILT_KERNEL_DIR/rk3562-roy01c.dtb" "$BINARIES_DIR/rk3562-roy01c.dtb"
+fi
 cp -f "$BOOTLOADER_DIR/uboot.bin" "$BINARIES_DIR/uboot.bin"
 cp -f "$BOOTLOADER_DIR/rk3562-ro520c-lp3x-v10-linux.dtb" "$BINARIES_DIR/rk3562-ro520c-lp3x-v10-linux.dtb"
 cp -f "$BOOTLOADER_DIR"/bmps/*.bmp "$BINARIES_DIR/"

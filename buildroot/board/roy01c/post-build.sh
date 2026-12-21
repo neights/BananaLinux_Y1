@@ -6,6 +6,11 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 
 chmod 0755 "$T/usr/libexec/banana/board" "$T/usr/libexec/banana/run-"* "$T/usr/libexec/banana/firstboot" 2>/dev/null || true
 
+if [ ! -d "$T/lib/modules/6.6.89-banana-roy01c" ] && [ -f "$HERE/prebuilt/kernel/modules.tar.gz" ]; then
+    mkdir -p "$T/lib/modules"
+    tar -xzf "$HERE/prebuilt/kernel/modules.tar.gz" -C "$T"
+fi
+
 sh "$HERE/../rgds/post-build.sh" "$T" "${2:-roy01c}"
 
 mkdir -p "$T/etc/modprobe.d" "$T/etc/banana"

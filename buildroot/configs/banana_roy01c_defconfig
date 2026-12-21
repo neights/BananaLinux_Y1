@@ -27,16 +27,19 @@ BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_BANANA_PATH)/board/roy01c/post-buil
 BR2_ROOTFS_POST_IMAGE_SCRIPT="$(BR2_EXTERNAL_BANANA_PATH)/board/roy01c/post-image.sh"
 BR2_ROOTFS_POST_SCRIPT_ARGS="roy01c"
 
-# Linux 6.6.89 BSP from local y1image tarball with ROCKNIX initramfs removed & dual-module Panfrost/kbase enabled
-BR2_LINUX_KERNEL=y
-BR2_LINUX_KERNEL_CUSTOM_TARBALL=y
-BR2_LINUX_KERNEL_CUSTOM_TARBALL_LOCATION="file:///mnt/hgfs/sdb3/home/ice/3562/y1image/rockchip-kernel-6.6-1ba51b059f25.tar.gz"
-BR2_LINUX_KERNEL_DEFCONFIG="rockchip_linux"
-BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="/mnt/hgfs/sdb3/home/ice/3562/y1image/board/roy01c/6.6/roy01c.config $(BR2_EXTERNAL_BANANA_PATH)/board/roy01c/linux-roy01c-banana.fragment"
-BR2_LINUX_KERNEL_DTS_SUPPORT=y
-BR2_LINUX_KERNEL_INTREE_DTS_NAME="rockchip/rk3562-roy01c"
-BR2_LINUX_KERNEL_NEEDS_HOST_OPENSSL=y
-BR2_LINUX_KERNEL_NEEDS_HOST_LIBELF=y
+# Prebuilt Linux 6.6.89-banana-roy01c (Image, rk3562-roy01c.dtb, modules.tar.gz) bundled under
+# buildroot/board/roy01c/prebuilt/kernel/. See buildroot/board/roy01c/prebuilt/kernel/README.md
+# for kernel source placement if rebuilding Linux from source:
+# BR2_LINUX_KERNEL is not set
+# BR2_LINUX_KERNEL=y
+# BR2_LINUX_KERNEL_CUSTOM_TARBALL=y
+# BR2_LINUX_KERNEL_CUSTOM_TARBALL_LOCATION="file://$(TOPDIR)/../../y1image/rockchip-kernel-6.6-1ba51b059f25.tar.gz"
+# BR2_LINUX_KERNEL_DEFCONFIG="rockchip_linux"
+# BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_BANANA_PATH)/../../y1image/board/roy01c/6.6/roy01c.config $(BR2_EXTERNAL_BANANA_PATH)/board/roy01c/linux-roy01c-banana.fragment"
+# BR2_LINUX_KERNEL_DTS_SUPPORT=y
+# BR2_LINUX_KERNEL_INTREE_DTS_NAME="rockchip/rk3562-roy01c"
+# BR2_LINUX_KERNEL_NEEDS_HOST_OPENSSL=y
+# BR2_LINUX_KERNEL_NEEDS_HOST_LIBELF=y
 
 # Reuse factory uboot.bin via board/roy01c/post-image.sh (do not build U-Boot)
 # BR2_TARGET_UBOOT is not set

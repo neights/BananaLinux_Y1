@@ -19,8 +19,8 @@ GESFTPSERVER_CONF_OPTS += --enable-daemon
 # driver mainline merged in v7.3 and v7.2.7 doesn't have (imu/inv_icm42607): copied in and wired into the IIO tree.
 BANANA_RGDS = $(BR2_EXTERNAL_BANANA_PATH)/board/rgds
 BANANA_ROY01C = $(BR2_EXTERNAL_BANANA_PATH)/board/roy01c
-BANANA_RK3562_510 = /mnt/hgfs/sdb3/home/ice/3562/kernel-rockchip-5.10
-BANANA_RK3562_Y1_BOARD = /mnt/hgfs/sdb3/home/ice/3562/y1image/board/roy01c/6.6
+BANANA_RK3562_510 ?= $(BR2_EXTERNAL_BANANA_PATH)/../../kernel-rockchip-5.10
+BANANA_RK3562_Y1_BOARD ?= $(BR2_EXTERNAL_BANANA_PATH)/../../y1image/board/roy01c/6.6
 
 ifeq ($(call qstrip,$(BR2_ROOTFS_POST_SCRIPT_ARGS)),roy01c)
 define BANANA_LINUX_ROY01C_PATCHES
