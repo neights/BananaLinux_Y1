@@ -10,7 +10,8 @@
 # speakers are two aw88166 amplifiers whose control is an attenuation instead: 0 the loudest, 1023 mute, 64 a 6 dB
 # step, and this kernel names them "Left PCM" and "Right PCM" (amixer's "PCM" isn't there, so the keys changed
 # nothing); amixer -M can't map it (no dB scale), so the same curve is a table here, 0% mute.
-read -r CARD CONTROL < /run/banana/mixer 2>/dev/null || exit 1
+MIXER_FILE=${BANANA_MIXER_FILE:-/run/banana/mixer}
+read -r CARD CONTROL < "$MIXER_FILE" 2>/dev/null || exit 1
 # Bluetooth headphones playing (bananad writes "bluealsa <PCM path>"): their own volume, 0-127 over AVRCP (or
 # bluez-alsa's software volume when they have none), in straight steps: the headphones apply their own curve
 if [ "$CARD" = bluealsa ]; then
@@ -33,9 +34,16 @@ if [ "$(cat /proc/asound/card$CARD/id 2>/dev/null)" = aw88166 ]; then
     AW="$CONTROL"
     amixer -c $CARD sget "$CONTROL" >/dev/null 2>&1 || AW="Left $CONTROL|Right $CONTROL"
 fi
+RK817_DAC=0
+case $CONTROL in
+DAC|"DAC Playback") [ -z "$AW" ] && RK817_DAC=1 ;;
+esac
 
 # the aw88166's attenuation for 0..100% (python: ALSA's volume_mapping.c with -95.8..0 dB, 1022 the quietest step)
 AW_TABLE="1023 931 863 808 763 724 689 659 631 606 583 562 542 524 506 490 475 460 446 433 421 409 397 386 375 365 355 346 336 327 319 310 302 294 287 279 272 265 258 251 244 238 232 225 219 213 208 202 196 191 186 180 175 170 165 160 156 151 146 142 137 133 129 124 120 116 112 108 104 100 96 92 89 85 81 78 74 71 67 64 60 57 54 50 47 44 41 38 35 32 29 26 23 20 17 14 11 8 5 3 0"
+
+# the rk817 DAC's 0..252 range for 0..100% on ROY01C (rk817_dac_vol_put rejects 253..255 with -EINVAL; ALSA 10^(dB/60) over -95..-2.22 dB)
+RK817_DAC_TABLE="0 1 1 4 24 40 53 64 73 82 89 96 102 108 113 118 122 127 131 134 138 142 145 148 151 154 157 159 162 164 167 169 171 174 176 178 180 182 184 185 187 189 191 192 194 195 197 199 200 202 203 204 206 207 208 210 211 212 213 215 216 217 218 219 220 222 223 224 225 226 227 228 229 230 231 232 233 234 234 235 236 237 238 239 240 240 241 242 243 244 245 245 246 247 248 248 249 250 251 251 252"
 
 raw() {   # raw <control>: the amplifier's attenuation now
     amixer -c $CARD sget "$1" 2>/dev/null | sed -n 's/.*Playback \([0-9]*\) \[.*/\1/p' | head -n 1
@@ -52,6 +60,17 @@ get() {
             i=$((i + 1))
         done
         echo $best
+    elif [ $RK817_DAC = 1 ]; then
+        v=$(amixer -c $CARD cget "name=DAC Playback Volume" 2>/dev/null | sed -n 's/^ *: values=\([0-9]*\).*/\1/p' | head -n 1)
+        [ -n "$v" ] || exit 1
+        [ "$v" -le 0 ] && echo 0 && return
+        i=0 best=1 bd=9999
+        for t in $RK817_DAC_TABLE; do
+            d=$((t - v)); [ $d -lt 0 ] && d=$((-d))
+            [ $i -gt 0 ] && [ $d -lt $bd ] && { bd=$d; best=$i; }
+            i=$((i + 1))
+        done
+        echo $best
     else
         # (the playback's percent: the rk817's Master has the microphone's on the same line, kept at 100%)
         amixer -M -c $CARD sget "$CONTROL" 2>/dev/null | sed -n 's/.*Playback [0-9]* \[\([0-9]*\)%\].*/\1/p' | head -n 1
@@ -62,6 +81,9 @@ set_to() {
     if [ -n "$AW" ]; then
         set -- $AW_TABLE; shift $p; v=$1
         ifs=$IFS; IFS='|'; for c in $AW; do amixer -q -c $CARD sset "$c" $v || exit 1; done; IFS=$ifs	# (get splits the table after it)
+    elif [ $RK817_DAC = 1 ]; then
+        set -- $RK817_DAC_TABLE; shift $p; v=$1
+        amixer -q -c $CARD cset "name=DAC Playback Volume" "$v,$v" || exit 1
     else
         # playback only: the rk817's Master is the microphone's level too (bananad keeps that at 0 dB, #14)
         amixer -q -M -c $CARD sset "$CONTROL" playback $p% || exit 1

@@ -1577,7 +1577,7 @@ static void audio_route(void)
 		else {
 			const char *ctl = strcmp(cfg.mixer, "auto") ? cfg.mixer
 				: card_play == card_speaker ? "PCM"
-				: is_roy01c() ? "DAC Playback" : "Master";
+				: is_roy01c() ? "DAC" : "Master";
 			fprintf(f, "%d %s\n", card_play, ctl);
 		}
 		fclose(f);
