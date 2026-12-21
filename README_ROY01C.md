@@ -7,12 +7,13 @@ This fork adapts BananaOS (`0.8.1`) to the **AisRock RK3562 (`roy01c`)** single-
 - **Board & Buildroot config**: [banana_roy01c_defconfig](buildroot/configs/banana_roy01c_defconfig), [buildroot/board/roy01c/](buildroot/board/roy01c/), [buildroot/external.mk](buildroot/external.mk)
 - **Single-panel UI & hardware daemon**:
   - `banana-ui` (`ui/src/kms.cpp`, `ui/src/input.cpp`, `ui/src/main.cpp`): `1440×1080` rotated single-panel layout with virtual top/bottom screen toggle (`FN1` / `R3` / `F2`).
-  - `bananad` (`system/bananad/bananad.c`): RK817 audio (`DAC Playback Volume` / `Playback Mux`), `KEY_FN` (M button) support, single-panel backlight handling.
-- **Emulators & Ports**:
+  - `bananad` & system helpers (`system/bananad/bananad.c`, `system/rootfs/usr/libexec/banana/`): RK817 `DAC` mixer + 101-step `0..252` `volume` curve, `KEY_FN` (M button) support, `/sys/class/backlight/backlight` auto-detection, `rfkill`-based `bluetooth` toggle, and `panel-tune` skip on `roy01c`.
+- **Emulators, Store & Companion Apps**:
   - **RetroArch**: `play_joystick` autoconfig (`buildroot/package/retroarch/play_joystick.cfg`), RGUI/OSD rotation (`buildroot/patches/retroarch/0007-gfx-gl2-rotate-rgui-menu-and-osd-with-video_rotation.patch`).
   - **BananaDS** (`bananads`): Single-panel side-by-side / swap layout + `270°` rotated blit & touch (`buildroot/patches/bananads/0014-kms-single-panel-rotation-and-roy01c-keys.patch`), `FN1` swap / `FN2` layout toggle, automatic fallback in `run-nds`.
   - **PPSSPP** (`PPSSPPSDL`): Native GL/SDL `270°` rotation (`buildroot/package/ppsspp/0005-gl-sdl-display-rotation.patch`), enabled via `BANANA_ROTATE=270` in `run-psp`.
   - **SDL2 KMSDRM Ports** (`run-port`): Opt-in `SDL_KMSDRM_ROTATE=270` rotation in SDL2 (`buildroot/patches/sdl2/0005-kmsdrm-display-rotation.patch`) covering GLES2, `SDL_RenderPresent`, `SDL_GL_SwapWindow`, and evdev touch + `LD_PRELOAD=/usr/lib/banana/libbanana-glrot.so` (`ui/src/glrot.c`).
+  - **Store & Apps**: `run-store` / `run-dodakvarter` (SDL2 rotated side-by-side), `banana-activity` (single-panel `270°` + `R3` swap), `banana-randomizer` (rotated side-by-side), and `run-gw` / `run-pokedaisy` / `run-bank` (KMSDRM `270°` rotation).
 
 ## Prebuilt Kernel & Kernel Source Placement
 
