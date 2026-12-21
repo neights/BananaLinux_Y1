@@ -10,9 +10,19 @@ set -e
 DISK=${2:-$1}
 # sfdisk rewrites both entry arrays at their recorded addresses. Never let either point into the loader (#582).
 field() { hexdump -v -s "$1" -n 8 -e '1/8 "%u"' "$DISK"; }
+disk_name=${DISK##*/}
+p1=/sys/class/block/${disk_name}p1
+p2=/sys/class/block/${disk_name}p2
+p3=/sys/class/block/${disk_name}p3
+[ -r "$p1/start" ] && [ -r "$p2/start" ] && [ -r "$p3/start" ] || exit 1
+p1_start=$(cat "$p1/start"); p1_size=$(cat "$p1/size")
+p2_start=$(cat "$p2/start"); p2_size=$(cat "$p2/size")
+p3_start=$(cat "$p3/start"); p3_size=$(cat "$p3/size")
+DATA_START=$((p3_start + p3_size))
+[ "$p1_start" -ge 32768 ] && [ "$DATA_START" -ge 1212416 ] || exit 1
 check_gpt() {
     peer=$(field 544)
-    [ "$peer" -ge 1212448 ] && [ "$peer" -lt "$(cat "/sys/class/block/${DISK##*/}/size")" ] || exit 1
+    [ "$peer" -ge "$((DATA_START + 32))" ] && [ "$peer" -lt "$(cat "/sys/class/block/${disk_name}/size")" ] || exit 1
     for header in 512 "$((peer * 512))"; do
         [ "$(field $((header + 40)))" = 34 ] || exit 1
         [ "$(field $((header + 80)))" = "$((128 * 4294967296 + 128))" ] || exit 1
@@ -20,9 +30,9 @@ check_gpt() {
     [ "$(field 584)" = 2 ] && [ "$(field $((peer * 512 + 72)))" = "$((peer - 32))" ] || exit 1
 }
 check_gpt
-base='1 32768 131072 boot
-2 163840 524288 banana-root-a
-3 688128 524288 banana-root-b'
+base="1 $p1_start $p1_size boot
+2 $p2_start $p2_size banana-root-a
+3 $p3_start $p3_size banana-root-b"
 layout() { partx -g -r -o NR,START,SECTORS,NAME "$DISK"; }
 if [ "$1" != --format ]; then
     [ "$(layout)" = "$base" ] || exit 1
@@ -30,7 +40,7 @@ if [ "$1" != --format ]; then
     # the GPT's backup header to the real end of the card, then a partition over everything after the root
     sfdisk --relocate gpt-bak-std "$DISK"
     check_gpt
-    echo 'start=1212416, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="banana-new"' |
+    printf 'start=%s, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="banana-new"\n' "$DATA_START" |
         sfdisk --no-reread --no-tell-kernel --append --wipe-partitions always "$DISK"
     check_gpt
     partx --add --nr 4 "$DISK" || partx --update "$DISK"
@@ -38,9 +48,9 @@ if [ "$1" != --format ]; then
 else
     echo "Banana: formatting the data partition on $DISK (the first boot was cut off)" > /dev/kmsg
 fi
-p4=/sys/class/block/${DISK##*/}p4
-[ "$(cat "$p4/start")" = 1212416 ] || exit 1
+p4=/sys/class/block/${disk_name}p4
+[ "$(cat "$p4/start")" = "$DATA_START" ] || exit 1
 [ "$(layout)" = "$base
-4 1212416 $(cat "$p4/size") banana-new" ] || exit 1
+4 $DATA_START $(cat "$p4/size") banana-new" ] || exit 1
 mkfs.exfat -L BANANA ${DISK}p4
 sfdisk --no-reread --no-tell-kernel --part-label "$DISK" 4 banana-data

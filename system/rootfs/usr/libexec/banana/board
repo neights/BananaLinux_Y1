@@ -13,17 +13,19 @@ MODEL=${2-/proc/device-tree/model}
 CMDLINE=${3-/proc/cmdline}
 b=$(cat "$BOARD" 2>/dev/null)
 case $b in
-rgds|rgds-plus) printf '%s' "$b"; exit 0 ;;
+rgds|rgds-plus|roy01c) printf '%s' "$b"; exit 0 ;;
 esac
 # (sysfs names the same file as /proc/device-tree; a model file given by a caller, a test, is the only one read)
 ALT=/sys/firmware/devicetree/base/model; [ $# -ge 2 ] && ALT=
 for f in "$MODEL" $ALT; do
     [ -r "$f" ] || continue
+    if grep -qiE 'roy01c|rk3562' "$f" 2>/dev/null; then echo roy01c; exit 0; fi
     if grep -qi plus "$f" 2>/dev/null; then echo rgds-plus; exit 0; fi
     if grep -qi 'rg ds' "$f" 2>/dev/null; then echo rgds; exit 0; fi
 done
 for w in $(cat "$CMDLINE" 2>/dev/null); do
     case $w in
+    banana.board=roy01c) echo roy01c; exit 0 ;;
     banana.board=rgds-plus) echo rgds-plus; exit 0 ;;
     banana.board=rgds) echo rgds; exit 0 ;;
     esac

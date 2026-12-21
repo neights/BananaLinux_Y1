@@ -266,6 +266,7 @@ list)
         case $n in
         rgds-plus-*) b=rgds-plus; v=${n#rgds-plus-} ;;
         universal-*) b=universal; v=${n#universal-} ;;
+        roy01c-*) b=roy01c; v=${n#roy01c-} ;;
         rgds-*) b=rgds; v=${n#rgds-} ;;
         *) b=?; v=$n ;;
         esac

@@ -1,0 +1,51 @@
+# BananaOS for RK3562 (ROY01C):
+#   sector 64 (32K)..16M: factory uboot.bin (12.288 MB)
+#   partition 1 (boot, 264M FAT32): uncompressed Image, dtbs, factory logo*.bmp, extlinux.conf
+#   partition 2/3 (banana-root-a/b, 256M each): ZSTD SquashFS A/B root slots
+#   partition 4 (BANANA, exFAT): created on first boot by /usr/libexec/banana/firstboot
+image boot.vfat {
+	vfat {
+		extraargs = "-F 32 -s 8"
+		label = "BANANA-BOOT"
+		file a/Image { image = "Image" }
+		file a/rk3562-roy01c.dtb { image = "rk3562-roy01c.dtb" }
+		file a/boot-confirm { image = "boot-confirm" }
+		file device_trees/rk3562-ro520c-lp3x-v10-linux.dtb { image = "rk3562-ro520c-lp3x-v10-linux.dtb" }
+		file battery_0.bmp { image = "battery_0.bmp" }
+		file battery_1.bmp { image = "battery_1.bmp" }
+		file battery_2.bmp { image = "battery_2.bmp" }
+		file battery_3.bmp { image = "battery_3.bmp" }
+		file battery_fail.bmp { image = "battery_fail.bmp" }
+		file logo.bmp { image = "logo.bmp" }
+		file logo_kernel.bmp { image = "logo_kernel.bmp" }
+		file usb.bmp { image = "usb.bmp" }
+		file extlinux/extlinux.conf { image = "extlinux.conf" }
+	}
+	size = 264M
+}
+
+image banana-roy01c.img {
+	hdimage {
+		partition-table-type = "gpt"
+	}
+	partition u-boot {
+		in-partition-table = false
+		image = "uboot.bin"
+		offset = 32K
+	}
+	partition boot {
+		partition-type-uuid = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
+		bootable = true
+		image = "boot.vfat"
+		offset = 16M
+	}
+	partition banana-root-a {
+		partition-type-uuid = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+		image = "rootfs.squashfs"
+		size = 256M
+	}
+	partition banana-root-b {
+		partition-type-uuid = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+		size = 256M
+	}
+}

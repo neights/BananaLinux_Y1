@@ -10,6 +10,7 @@ want=$(awk -v k="${1##*/}" '/^#/ { next } match($0, / *= *[a-z]+[ \t\r]*$/) {
 	/data/banana/nds-per-game.conf 2>/dev/null)
 [ -n "$want" ] && echo "run-nds: ${1##*/} has its own emulator: $want" >&2
 [ -n "$want" ] || want=$(sed -n '/^ *nds_emulator *= */{s///p;q}' /data/banana/settings.conf 2>/dev/null)
+[ -n "$want" ] || want=$(sed -n '/^ *nds_emulator *= */{s///p;q}' /etc/banana/settings.conf 2>/dev/null)
 # A DSi game (DSiWare as .dsi, or as the 3DS eShop's .cia; a DSi-only cartridge's .nds, unit code 3 at 0x12): only
 # BananaDS runs them (DraStic is a DS only), whatever the setting says
 dsi=0
@@ -33,6 +34,9 @@ case $want in
 bananads|superdrastic) ;;
 *) want=superdrastic ;;
 esac
+if [ "$want" = superdrastic ] && [ ! -x /data/drastic/drastic ] && [ ! -d /usr/share/drastic ] && [ -x /usr/bin/bananads ]; then
+    echo "run-nds: DraStic isn't installed: BananaDS" >&2; want=bananads
+fi
 case $want in
 bananads) exec /usr/libexec/banana/run-bananads "$1" ;;
 *) exec /usr/libexec/banana/run-drastic "$1" ;;

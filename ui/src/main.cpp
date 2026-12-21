@@ -2880,7 +2880,12 @@ int main(int argc, char** argv)
 		usleep(50000);
 	}
 	SoftBackend be(disp.width(), disp.height());
-	logf("panels %dx%d%s", disp.width(), disp.height(), disp.masterAtOpen ? "" : " (the display's master still held by another program: taken at the first frame)");
+	if (disp.isSinglePanel())
+		logf("single-panel %dx%d (phys %dx%d rot %d off %d,%d, active=%d)%s", disp.width(), disp.height(),
+			disp.physWidth(), disp.physHeight(), disp.rotateDeg(), disp.offsetX(), disp.offsetY(), disp.activeScreen(),
+			disp.masterAtOpen ? "" : " (the display's master still held by another program: taken at the first frame)");
+	else
+		logf("panels %dx%d%s", disp.width(), disp.height(), disp.masterAtOpen ? "" : " (the display's master still held by another program: taken at the first frame)");
 	bootMark("banana-ui: panels open");
 	// the screen colours (Settings > Look & sound > Screen colours): each screen's own (the one colour table on one)
 	auto applyColors = [&](const char* when)
@@ -2969,7 +2974,13 @@ int main(int argc, char** argv)
 	const bool setupNow = firstSetup || !setupAt.empty();
 
 	Input input;
+	auto syncInputPanel = [&]()
+	{
+		input.configureSinglePanel(disp.isSinglePanel(), disp.rotateDeg(), disp.physWidth(), disp.physHeight(),
+			disp.offsetX(), disp.offsetY(), disp.activeScreen());
+	};
 	input.open(o.touch, disp.width(), disp.height());
+	syncInputPanel();
 	float scale = disp.height() / 480.0f;
 	Settings settingsView(&be, o.assets, o.data, scale, variant);
 	settingsView.thumbArgs = "--assets " + shellQuote(o.assets) + " --splash " + shellQuote(o.splash) + " --banana " + shellQuote(o.banana) +
@@ -3226,6 +3237,22 @@ int main(int argc, char** argv)
 			b.key = Key::B;
 			handleAgain(b);
 			return;
+		}
+		if (ev.key == Key::OTHER && disp.isSinglePanel() && ev.type == InputEvent::PRESS)
+		{
+			static int swapCode = []() {
+				const char* e = getenv("BANANA_SWAP_KEY");
+				return (e && *e) ? atoi(e) : 615;	// ROY01C FN1 by default
+			}();
+			if (ev.code == swapCode || ev.code == BTN_THUMBR || ev.code == KEY_F2)
+			{
+				int s = disp.toggleScreen();
+				input.setActiveScreen(s);
+				sound.play("scroll");
+				logf("single-panel: showing %s screen", s == 0 ? "top" : "bottom");
+				dirty = true;
+				return;
+			}
 		}
 		if (ev.key == Key::OTHER) return;	// (L3, R3: the game panel's Companion buttons; nothing in the menu)
 		if (ev.type == InputEvent::PRESS || ev.type == InputEvent::TOUCH_DOWN) { boost.frame(nowMs()); fstat.press(ev.t); }	// what it starts drawn fast
@@ -4044,6 +4071,7 @@ int main(int argc, char** argv)
 		else applyColors("after the game");
 		be.invalidate();
 		input.open(o.touch, disp.width(), disp.height());
+		syncInputPanel();
 		bottomIdle.setOwned(false, nowMs());	// the game session is over: the menu keeps the bottom screen awake
 		std::lock_guard<std::mutex> l(worker.uiLock);
 		{
@@ -4138,7 +4166,7 @@ int main(int argc, char** argv)
 		double now = nowMs();
 		if (!disp.isOpen() && now >= dispRetryAt)
 		{
-			if (disp.open(o.top, err)) { disp.blank(); applyColors("the display came back"); be.invalidate(); dirty = true; drawn = false; dispRetryAt = 0; }
+			if (disp.open(o.top, err)) { disp.blank(); applyColors("the display came back"); syncInputPanel(); be.invalidate(); dirty = true; drawn = false; dispRetryAt = 0; }
 			else dispRetryAt = now + 500;
 		}
 		{
@@ -4149,7 +4177,7 @@ int main(int argc, char** argv)
 			std::lock_guard<std::mutex> l(worker.uiLock);
 			if (rearrange(lib, *ui)) dirty = true;
 		}
-		if (input.rescanDue()) input.open(o.touch, disp.width(), disp.height());	// a pad came or went
+		if (input.rescanDue()) { input.open(o.touch, disp.width(), disp.height()); syncInputPanel(); }	// a pad came or went
 		{
 			// the display controller's interrupt storm, looked at every 10 s without waiting: over 20000 a second on
 			// average since the last look, the full check (it measures again and switches the panels off and on)

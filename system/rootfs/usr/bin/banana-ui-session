@@ -4,6 +4,7 @@
 # (the RG DS's UART, QEMU's serial) instead; banana.top=<connector> names the top panel's connector (DSI-2) and
 # banana.touch=<device> the bottom panel's touchscreen (part of its sysfs path), for a display other than the RG DS's.
 LOG=/data/banana/logs/banana-ui.log
+[ -f /etc/banana/env ] && . /etc/banana/env
 mkdir -p /data/banana/logs 2>/dev/null && touch $LOG.w 2>/dev/null && rm -f $LOG.w || LOG=/run/banana/banana-ui.log
 for a in $(cat /proc/cmdline); do
     case $a in

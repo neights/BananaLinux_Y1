@@ -41,9 +41,15 @@ namespace banana
 		case BTN_TR: case BTN_TR2: case KEY_PAGEDOWN: return Key::R;
 		case BTN_START: case KEY_S: return Key::START;
 		case BTN_SELECT: case KEY_TAB: return Key::SELECT;
-		case BTN_MODE: case KEY_F1: return Key::MENU;
+		case BTN_MODE: case KEY_FN: case KEY_HOME: case KEY_F1: return Key::MENU;
 		case BTN_Z: case BTN_THUMBL: case BTN_THUMBR: return Key::OTHER;
-		default: return Key::NONE;
+		case 614: case 615: case KEY_F2: return Key::OTHER;	// ROY01C FN2/FN1, F2: single-panel screen switch
+		default:
+		{
+			const char* env = getenv("BANANA_SWAP_KEY");
+			if (env && *env && code == atoi(env)) return Key::OTHER;
+			return Key::NONE;
+		}
 		}
 	}
 
@@ -130,6 +136,22 @@ namespace banana
 		closedir(d);
 	}
 
+	void Input::configureSinglePanel(bool on, int rotDeg, int physW, int physH, int xOff, int yOff, int activeScr)
+	{
+		singleMode = on;
+		singleRot = rotDeg;
+		singlePhysW = std::max(1, physW);
+		singlePhysH = std::max(1, physH);
+		singleXOff = xOff;
+		singleYOff = yOff;
+		singleActiveScr = activeScr ? 1 : 0;
+	}
+
+	void Input::setActiveScreen(int s)
+	{
+		singleActiveScr = s ? 1 : 0;
+	}
+
 	void Input::close()
 	{
 		for (auto& d : devs) ::close(d.fd);
@@ -187,10 +209,27 @@ namespace banana
 					else if (e.type == EV_SYN && e.code == SYN_REPORT)
 					{
 						InputEvent o;
-						o.screen = dv->screen;
-						float sx = dv->maxX > dv->minX ? (float)pw / (dv->maxX - dv->minX + 1) : 1;
-						float sy = dv->maxY > dv->minY ? (float)ph / (dv->maxY - dv->minY + 1) : 1;
-						o.x = (dv->x - dv->minX) * sx; o.y = (dv->y - dv->minY) * sy;
+						o.screen = singleMode ? singleActiveScr : dv->screen;
+						if (singleMode)
+						{
+							float sx = dv->maxX > dv->minX ? (float)singlePhysW / (dv->maxX - dv->minX + 1) : 1;
+							float sy = dv->maxY > dv->minY ? (float)singlePhysH / (dv->maxY - dv->minY + 1) : 1;
+							float px = (dv->x - dv->minX) * sx;
+							float py = (dv->y - dv->minY) * sy;
+							float lx = px, ly = py;
+							if (singleRot == 270) { lx = (singlePhysH - 1.0f - py) - singleXOff; ly = px - singleYOff; }
+							else if (singleRot == 90) { lx = py - singleXOff; ly = (singlePhysW - 1.0f - px) - singleYOff; }
+							else if (singleRot == 180) { lx = (singlePhysW - 1.0f - px) - singleXOff; ly = (singlePhysH - 1.0f - py) - singleYOff; }
+							else { lx = px - singleXOff; ly = py - singleYOff; }
+							o.x = std::max(0.0f, std::min((float)(pw - 1), lx));
+							o.y = std::max(0.0f, std::min((float)(ph - 1), ly));
+						}
+						else
+						{
+							float sx = dv->maxX > dv->minX ? (float)pw / (dv->maxX - dv->minX + 1) : 1;
+							float sy = dv->maxY > dv->minY ? (float)ph / (dv->maxY - dv->minY + 1) : 1;
+							o.x = (dv->x - dv->minX) * sx; o.y = (dv->y - dv->minY) * sy;
+						}
 						if (dv->down && !dv->wasDown) { o.type = InputEvent::TOUCH_DOWN; sink1(o, e); }
 						else if (dv->down && dv->moved) { o.type = InputEvent::TOUCH_MOVE; sink1(o, e); }
 						else if (!dv->down && dv->wasDown) { o.type = InputEvent::TOUCH_UP; sink1(o, e); }

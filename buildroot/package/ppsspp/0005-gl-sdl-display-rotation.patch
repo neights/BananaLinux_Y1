@@ -1,0 +1,237 @@
+--- a/Common/GPU/OpenGL/GLQueueRunner.cpp
++++ b/Common/GPU/OpenGL/GLQueueRunner.cpp
+@@ -5,6 +5,7 @@
+ #include "Common/GPU/OpenGL/GLFeatures.h"
+ #include "Common/GPU/OpenGL/DataFormatGL.h"
+ #include "Common/Math/math_util.h"
++#include "Common/System/Display.h"
+ #include "Common/VR/PPSSPPVR.h"
+ 
+ #include "Common/Log.h"
+@@ -854,6 +855,13 @@
+ 
+ 	GLRect2D scissorRc = { -1, -1, -1, -1 };
+ 
++	int physW = curFBWidth_;
++	int physH = curFBHeight_;
++	if (!curFB_ && (g_display.rotation == DisplayRotation::ROTATE_90 || g_display.rotation == DisplayRotation::ROTATE_270)) {
++		physW = curFBHeight_;
++		physH = curFBWidth_;
++	}
++
+ 	CHECK_GL_ERROR_IF_DEBUG();
+ 	auto &commands = step.commands;
+ 	for (const auto &c : commands) {
+@@ -962,6 +970,12 @@
+ 			// we re-enable it at the end.
+ 			if (c.clear.scissorW == 0) {
+ 				glDisable(GL_SCISSOR_TEST);
++			} else if (!curFB_ && g_display.rotation != DisplayRotation::ROTATE_0) {
++				DisplayRect<int> rc{ c.clear.scissorX, c.clear.scissorY, c.clear.scissorW, c.clear.scissorH };
++				RotateRectToDisplay(rc, physW, physH);
++				int sy = physH - rc.y - rc.h;
++				glScissor(rc.x, sy, rc.w, rc.h);
++				scissorRc.x = -1;
+ 			} else {
+ 				glScissor(c.clear.scissorX, c.clear.scissorY, c.clear.scissorW, c.clear.scissorH);
+ 			}
+@@ -1002,17 +1016,30 @@
+ 			break;
+ 		case GLRRenderCommand::VIEWPORT:
+ 		{
++			float x = c.viewport.vp.x;
+ 			float y = c.viewport.vp.y;
+-			if (!curFB_)
+-				y = curFBHeight_ - y - c.viewport.vp.h;
++			float w = c.viewport.vp.w;
++			float h = c.viewport.vp.h;
++			if (!curFB_) {
++				if (g_display.rotation != DisplayRotation::ROTATE_0) {
++					DisplayRect<float> rc{ x, y, w, h };
++					RotateRectToDisplay(rc, (float)physW, (float)physH);
++					x = rc.x;
++					y = (float)physH - rc.y - rc.h;
++					w = rc.w;
++					h = rc.h;
++				} else {
++					y = curFBHeight_ - y - h;
++				}
++			}
+ 
+ 			// TODO: Support FP viewports through glViewportArrays
+-			if (viewport.x != c.viewport.vp.x || viewport.y != y || viewport.w != c.viewport.vp.w || viewport.h != c.viewport.vp.h) {
+-				glViewport((GLint)c.viewport.vp.x, (GLint)y, (GLsizei)c.viewport.vp.w, (GLsizei)c.viewport.vp.h);
+-				viewport.x = c.viewport.vp.x;
++			if (viewport.x != x || viewport.y != y || viewport.w != w || viewport.h != h) {
++				glViewport((GLint)x, (GLint)y, (GLsizei)w, (GLsizei)h);
++				viewport.x = x;
+ 				viewport.y = y;
+-				viewport.w = c.viewport.vp.w;
+-				viewport.h = c.viewport.vp.h;
++				viewport.w = w;
++				viewport.h = h;
+ 			}
+ 
+ 			if (viewport.minZ != c.viewport.vp.minZ || viewport.maxZ != c.viewport.vp.maxZ) {
+@@ -1033,15 +1060,28 @@
+ 		}
+ 		case GLRRenderCommand::SCISSOR:
+ 		{
++			int x = c.scissor.rc.x;
+ 			int y = c.scissor.rc.y;
+-			if (!curFB_)
+-				y = curFBHeight_ - y - c.scissor.rc.h;
+-			if (scissorRc.x != c.scissor.rc.x || scissorRc.y != y || scissorRc.w != c.scissor.rc.w || scissorRc.h != c.scissor.rc.h) {
+-				glScissor(c.scissor.rc.x, y, c.scissor.rc.w, c.scissor.rc.h);
+-				scissorRc.x = c.scissor.rc.x;
++			int w = c.scissor.rc.w;
++			int h = c.scissor.rc.h;
++			if (!curFB_) {
++				if (g_display.rotation != DisplayRotation::ROTATE_0) {
++					DisplayRect<int> rc{ x, y, w, h };
++					RotateRectToDisplay(rc, physW, physH);
++					x = rc.x;
++					y = physH - rc.y - rc.h;
++					w = rc.w;
++					h = rc.h;
++				} else {
++					y = curFBHeight_ - y - h;
++				}
++			}
++			if (scissorRc.x != x || scissorRc.y != y || scissorRc.w != w || scissorRc.h != h) {
++				glScissor(x, y, w, h);
++				scissorRc.x = x;
+ 				scissorRc.y = y;
+-				scissorRc.w = c.scissor.rc.w;
+-				scissorRc.h = c.scissor.rc.h;
++				scissorRc.w = w;
++				scissorRc.h = h;
+ 			}
+ 			CHECK_GL_ERROR_IF_DEBUG();
+ 			break;
+--- a/SDL/SDLMain.cpp
++++ b/SDL/SDLMain.cpp
+@@ -901,6 +901,45 @@
+ 
+ SDL_Cursor *g_builtinCursors[SDL_NUM_SYSTEM_CURSORS];
+ 
++static void ApplyBananaRotation() {
++	const char *env = getenv("BANANA_ROTATE");
++	int deg = env && *env ? atoi(env) : 0;
++	g_display.rot_matrix.setIdentity();
++	if (deg == 270) {
++		g_display.rotation = DisplayRotation::ROTATE_270;
++		g_display.rot_matrix.setRotationZ90();
++	} else if (deg == 90) {
++		g_display.rotation = DisplayRotation::ROTATE_90;
++		g_display.rot_matrix.setRotationZ270();
++	} else if (deg == 180) {
++		g_display.rotation = DisplayRotation::ROTATE_180;
++		g_display.rot_matrix.setRotationZ180();
++	} else {
++		g_display.rotation = DisplayRotation::ROTATE_0;
++	}
++}
++
++static void BananaRotateNormalizedTouch(float fx, float fy, float *lx, float *ly) {
++	switch (g_display.rotation) {
++	case DisplayRotation::ROTATE_270:
++		*lx = 1.0f - fy;
++		*ly = fx;
++		break;
++	case DisplayRotation::ROTATE_90:
++		*lx = fy;
++		*ly = 1.0f - fx;
++		break;
++	case DisplayRotation::ROTATE_180:
++		*lx = 1.0f - fx;
++		*ly = 1.0f - fy;
++		break;
++	default:
++		*lx = fx;
++		*ly = fy;
++		break;
++	}
++}
++
+ static SDL_SystemCursor GetSDLCursorFromImgui(ImGuiMouseCursor cursor) {
+ 	switch (cursor) {
+ 	case ImGuiMouseCursor_Arrow:        return SDL_SYSTEM_CURSOR_ARROW; break;
+@@ -962,6 +1001,9 @@
+ 			bool fullscreen = (window_flags & (SDL_WINDOW_FULLSCREEN));
+ 
+ 			// This one calls NativeResized if the size changed.
++			if (g_display.rotation == DisplayRotation::ROTATE_90 || g_display.rotation == DisplayRotation::ROTATE_270) {
++				std::swap(new_width_px, new_height_px);
++			}
+ 			Native_UpdateScreenScale(new_width_px, new_height_px, UIScaleFactorToMultiplier(g_Config.iUIScaleFactor));
+ 
+ 			// Set variable here in case fullscreen was toggled by hotkey
+@@ -1100,12 +1142,12 @@
+ #if !PPSSPP_PLATFORM(MAC)
+ 	case SDL_FINGERMOTION:
+ 		{
+-			int w, h;
+-			SDL_GetWindowSize(window, &w, &h);
++			float lx, ly;
++			BananaRotateNormalizedTouch(event.tfinger.x, event.tfinger.y, &lx, &ly);
+ 			TouchInput input{};
+ 			input.id = event.tfinger.fingerId;
+-			input.x = event.tfinger.x * w * g_DesktopDPI * g_display.dpi_scale_x;
+-			input.y = event.tfinger.y * h * g_DesktopDPI * g_display.dpi_scale_x;
++			input.x = lx * g_display.pixel_xres * g_display.dpi_scale_x;
++			input.y = ly * g_display.pixel_yres * g_display.dpi_scale_y;
+ 			input.flags = TouchInputFlags::MOVE;
+ 			input.timestamp = event.tfinger.timestamp;
+ 			NativeTouch(input);
+@@ -1113,12 +1155,12 @@
+ 		}
+ 	case SDL_FINGERDOWN:
+ 		{
+-			int w, h;
+-			SDL_GetWindowSize(window, &w, &h);
++			float lx, ly;
++			BananaRotateNormalizedTouch(event.tfinger.x, event.tfinger.y, &lx, &ly);
+ 			TouchInput input{};
+ 			input.id = event.tfinger.fingerId;
+-			input.x = event.tfinger.x * w * g_DesktopDPI * g_display.dpi_scale_x;
+-			input.y = event.tfinger.y * h * g_DesktopDPI * g_display.dpi_scale_x;
++			input.x = lx * g_display.pixel_xres * g_display.dpi_scale_x;
++			input.y = ly * g_display.pixel_yres * g_display.dpi_scale_y;
+ 			input.flags = TouchInputFlags::DOWN;
+ 			input.timestamp = event.tfinger.timestamp;
+ 			NativeTouch(input);
+@@ -1132,12 +1174,12 @@
+ 		}
+ 	case SDL_FINGERUP:
+ 		{
+-			int w, h;
+-			SDL_GetWindowSize(window, &w, &h);
++			float lx, ly;
++			BananaRotateNormalizedTouch(event.tfinger.x, event.tfinger.y, &lx, &ly);
+ 			TouchInput input{};
+ 			input.id = event.tfinger.fingerId;
+-			input.x = event.tfinger.x * w * g_DesktopDPI * g_display.dpi_scale_x;
+-			input.y = event.tfinger.y * h * g_DesktopDPI * g_display.dpi_scale_x;
++			input.x = lx * g_display.pixel_xres * g_display.dpi_scale_x;
++			input.y = ly * g_display.pixel_yres * g_display.dpi_scale_y;
+ 			input.flags = TouchInputFlags::UP;
+ 			input.timestamp = event.tfinger.timestamp;
+ 			NativeTouch(input);
+@@ -1723,9 +1765,15 @@
+ 
+ 	UpdateScreenDPI(window);
+ 
++	ApplyBananaRotation();
++
+ 	float dpi_scale = 1.0f / (g_ForcedDPI == 0.0f ? g_DesktopDPI : g_ForcedDPI);
+ 
+-	Native_UpdateScreenScale(w * g_DesktopDPI, h * g_DesktopDPI, UIScaleFactorToMultiplier(g_Config.iUIScaleFactor));
++	int log_w = w, log_h = h;
++	if (g_display.rotation == DisplayRotation::ROTATE_90 || g_display.rotation == DisplayRotation::ROTATE_270) {
++		std::swap(log_w, log_h);
++	}
++	Native_UpdateScreenScale(log_w * g_DesktopDPI, log_h * g_DesktopDPI, UIScaleFactorToMultiplier(g_Config.iUIScaleFactor));
+ 
+ 	bool mainThreadIsRender = g_Config.iGPUBackend == (int)GPUBackend::OPENGL;
+ 

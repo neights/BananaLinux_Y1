@@ -68,6 +68,10 @@ define RETROARCH_INSTALL_TARGET_CMDS
 		$(TARGET_DIR)/usr/share/libretro/autoconfig/udev/retrogame_joypad.cfg
 	sed -e '/^input_r_x_/d' -e '/^input_r_y_/d' $(RETROARCH_PKGDIR)/retrogame_joypad.cfg \
 		> $(TARGET_DIR)/usr/share/libretro/autoconfig-one-stick/udev/retrogame_joypad.cfg
+	$(INSTALL) -D -m 0644 $(RETROARCH_PKGDIR)/play_joystick.cfg \
+		$(TARGET_DIR)/usr/share/libretro/autoconfig/udev/play_joystick.cfg
+	sed -e '/^input_r_x_/d' -e '/^input_r_y_/d' $(RETROARCH_PKGDIR)/play_joystick.cfg \
+		> $(TARGET_DIR)/usr/share/libretro/autoconfig-one-stick/udev/play_joystick.cfg
 	if [ -d $(@D)/joypads/udev ]; then \
 		for d in autoconfig autoconfig-one-stick; do \
 			find $(@D)/joypads/udev -maxdepth 1 -type f \

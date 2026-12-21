@@ -1,0 +1,112 @@
+--- a/gfx/drivers/gl2.c
++++ b/gfx/drivers/gl2.c
+@@ -807,6 +807,35 @@
+    return delta_x * scale;
+ }
+ 
++static void gl2_get_ui_mvp(const gl2_t *gl, math_matrix_4x4 *out)
++{
++   settings_t *settings = config_get_ptr();
++   unsigned rot_idx     = settings ? (settings->uints.video_rotation % 4) : 0;
++
++   if (rot_idx == 0)
++   {
++      *out = gl->mvp_no_rot;
++      return;
++   }
++
++   {
++      math_matrix_4x4 rot = {
++         { 0.0f, 0.0f, 0.0f, 0.0f,
++           0.0f, 0.0f, 0.0f, 0.0f,
++           0.0f, 0.0f, 1.0f, 0.0f,
++           0.0f, 0.0f, 0.0f, 1.0f }
++      };
++      float radians = M_PI * (90.0f * rot_idx) / 180.0f;
++      float cosine  = cosf(radians);
++      float sine    = sinf(radians);
++      MAT_ELEM_4X4(rot, 0, 0) = cosine;
++      MAT_ELEM_4X4(rot, 0, 1) = -sine;
++      MAT_ELEM_4X4(rot, 1, 0) = sine;
++      MAT_ELEM_4X4(rot, 1, 1) = cosine;
++      matrix_4x4_multiply(*out, rot, gl->mvp_no_rot);
++   }
++}
++
+ static void gl2_raster_font_draw_vertices(gl2_t *gl,
+       gl2_raster_t *font,
+       const video_coords_t *coords)
+@@ -819,9 +848,10 @@
+ 
+    if (gl->shader)
+    {
++      math_matrix_4x4 mvp_ui;
+       gl->shader->set_coords(gl->shader_data, coords);
+-      gl->shader->set_mvp(gl->shader_data,
+-            &gl->mvp_no_rot);
++      gl2_get_ui_mvp(gl, &mvp_ui);
++      gl->shader->set_mvp(gl->shader_data, &mvp_ui);
+    }
+ 
+    glDrawArrays(GL_TRIANGLES, 0, coords->vertices);
+@@ -839,15 +869,19 @@
+    GLfloat font_vertex[2 * 6 * MAX_MSG_LEN_CHUNK];
+    GLfloat font_color[4 * 6 * MAX_MSG_LEN_CHUNK];
+    GLfloat font_lut_tex_coord[2 * 6 * MAX_MSG_LEN_CHUNK];
++   settings_t *settings = config_get_ptr();
++   bool rot_odd         = settings && (settings->uints.video_rotation & 1);
++   unsigned vp_w        = rot_odd ? gl->vp.height : gl->vp.width;
++   unsigned vp_h        = rot_odd ? gl->vp.width : gl->vp.height;
+    const char* msg_end  = msg + msg_len;
+-   int x                = roundf(pos_x * gl->vp.width);
+-   int y                = roundf(pos_y * gl->vp.height);
++   int x                = roundf(pos_x * vp_w);
++   int y                = roundf(pos_y * vp_h);
+    int delta_x          = 0;
+    int delta_y          = 0;
+    float inv_tex_size_x = 1.0f / font->tex_width;
+    float inv_tex_size_y = 1.0f / font->tex_height;
+-   float inv_win_width  = 1.0f / gl->vp.width;
+-   float inv_win_height = 1.0f / gl->vp.height;
++   float inv_win_width  = 1.0f / vp_w;
++   float inv_win_height = 1.0f / vp_h;
+ 
+    switch (text_align)
+    {
+@@ -919,8 +953,11 @@
+    float line_height;
+    struct font_line_metrics *line_metrics = NULL;
+    int lines                              = 0;
++   settings_t *settings = config_get_ptr();
++   unsigned vp_h        = (settings && (settings->uints.video_rotation & 1))
++      ? gl->vp.width : gl->vp.height;
+    font->font_driver->get_line_metrics(font->font_data, &line_metrics);
+-   line_height = line_metrics->height * scale / gl->vp.height;
++   line_height = line_metrics->height * scale / vp_h;
+ 
+    for (;;)
+    {
+@@ -2745,8 +2782,12 @@
+    gl->coords.color     = gl->overlay_color_coord;
+    gl->coords.vertices  = 4 * gl->overlays;
+ 
+-   gl->shader->set_coords(gl->shader_data, &gl->coords);
+-   gl->shader->set_mvp(gl->shader_data, &gl->mvp_no_rot);
++   {
++      math_matrix_4x4 mvp_ui;
++      gl->shader->set_coords(gl->shader_data, &gl->coords);
++      gl2_get_ui_mvp(gl, &mvp_ui);
++      gl->shader->set_mvp(gl->shader_data, &mvp_ui);
++   }
+ 
+    for (i = 0; i < gl->overlays; i++)
+    {
+@@ -3326,7 +3367,7 @@
+    gl->coords.vertices    = 4;
+ 
+    gl->shader->set_coords(gl->shader_data, &gl->coords);
+-   gl->shader->set_mvp(gl->shader_data, &gl->mvp_no_rot);
++   gl->shader->set_mvp(gl->shader_data, &gl->mvp);
+ 
+    glEnable(GL_BLEND);
+ 

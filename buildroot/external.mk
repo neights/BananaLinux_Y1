@@ -18,6 +18,33 @@ GESFTPSERVER_CONF_OPTS += --enable-daemon
 # RG DS's panels at 60 Hz). And the RG DS's ICM-42607P IMU (3-axis gyroscope and accelerometer, i2c2 at 0x68), whose
 # driver mainline merged in v7.3 and v7.2.7 doesn't have (imu/inv_icm42607): copied in and wired into the IIO tree.
 BANANA_RGDS = $(BR2_EXTERNAL_BANANA_PATH)/board/rgds
+BANANA_ROY01C = $(BR2_EXTERNAL_BANANA_PATH)/board/roy01c
+BANANA_RK3562_510 = /mnt/hgfs/sdb3/home/ice/3562/kernel-rockchip-5.10
+BANANA_RK3562_Y1_BOARD = /mnt/hgfs/sdb3/home/ice/3562/y1image/board/roy01c/6.6
+
+ifeq ($(call qstrip,$(BR2_ROOTFS_POST_SCRIPT_ARGS)),roy01c)
+define BANANA_LINUX_ROY01C_PATCHES
+	cp $(BANANA_RK3562_510)/drivers/input/joystick/zed_joystick.c $(LINUX_DIR)/drivers/input/joystick/
+	rm -rf $(LINUX_DIR)/drivers/input/touchscreen/synaptics_dsx
+	cp -a $(BANANA_RK3562_510)/drivers/input/touchscreen/synaptics_dsx $(LINUX_DIR)/drivers/input/touchscreen/
+	rm -rf $(LINUX_DIR)/drivers/net/wireless/aic8800
+	cp -a $(BANANA_RK3562_510)/drivers/net/wireless/aic8800 $(LINUX_DIR)/drivers/net/wireless/
+	mkdir -p $(LINUX_DIR)/firmware
+	cp $(BANANA_RK3562_510)/firmware/*8800d80* $(LINUX_DIR)/firmware/
+	for p in input.patch rk817.patch rk628-pm.patch wireless.patch; do \
+		echo "Applying ROY01C $$p"; \
+		patch -p1 -N --batch --no-backup-if-mismatch -d $(LINUX_DIR) < $(BANANA_RK3562_Y1_BOARD)/$$p || exit 1; \
+	done
+	for p in $(sort $(wildcard $(BANANA_ROY01C)/linux-patches/*.patch)); do \
+		echo "Applying $$(basename $$p)"; \
+		patch -p1 -N --batch --no-backup-if-mismatch -d $(LINUX_DIR) < $$p || exit 1; \
+	done
+	cp $(BANANA_RK3562_Y1_BOARD)/rk3562-roy01c.dts $(LINUX_DIR)/arch/arm64/boot/dts/rockchip/
+	grep -q 'rk3562-roy01c.dtb' $(LINUX_DIR)/arch/arm64/boot/dts/rockchip/Makefile || \
+		echo 'dtb-$$(CONFIG_ARCH_ROCKCHIP) += rk3562-roy01c.dtb' >> $(LINUX_DIR)/arch/arm64/boot/dts/rockchip/Makefile
+endef
+LINUX_POST_PATCH_HOOKS += BANANA_LINUX_ROY01C_PATCHES
+else
 # ROCKNIX's kernel patches, applied as ROCKNIX applies them (patch -p1, fuzz allowed): a few of them were written
 # against a slightly different kernel and only fit with fuzz, which Buildroot's own patch step (-F0) refuses
 define BANANA_LINUX_ROCKNIX_PATCHES
@@ -50,6 +77,7 @@ define BANANA_LINUX_RGDS_DRIVERS
 	done
 endef
 LINUX_POST_PATCH_HOOKS += BANANA_LINUX_RGDS_DRIVERS
+endif
 
 # The RTL8821CS's Bluetooth firmware (btrtl, through hci_uart's H5): rtl_bt/rtl8821cs_fw.bin and the config it needs
 # for the UART (1.5 Mbaud, flow control), which linux-firmware ships as a link to rtl8761b_config.bin (WHENCE: Link

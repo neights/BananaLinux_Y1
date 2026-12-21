@@ -1,0 +1,47 @@
+diff -ruN a/drivers/gpu/drm/panfrost/panfrost_devfreq.c b/drivers/gpu/drm/panfrost/panfrost_devfreq.c
+--- a/drivers/gpu/drm/panfrost/panfrost_devfreq.c	2026-12-20 11:03:44.483573195 +0800
++++ b/drivers/gpu/drm/panfrost/panfrost_devfreq.c	2026-12-20 11:03:44.498573605 +0800
+@@ -5,6 +5,7 @@
+ #include <linux/devfreq.h>
+ #include <linux/devfreq_cooling.h>
+ #include <linux/nvmem-consumer.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_opp.h>
+ 
+@@ -131,6 +132,19 @@
+ 	if (ret)
+ 		return ret;
+ 
++	{
++		struct device_node *opp_np = of_parse_phandle(dev->of_node, "operating-points-v2", 0);
++		if (opp_np) {
++			if (of_property_read_bool(opp_np, "rockchip,supported-hw")) {
++				static const u32 rk_versions[2] = { 0x01, 0x01 };
++				ret = devm_pm_opp_set_supported_hw(dev, rk_versions, 2);
++			}
++			of_node_put(opp_np);
++			if (ret)
++				return ret;
++		}
++	}
++
+ 	ret = devm_pm_opp_set_regulators(dev, pfdev->comp->supply_names);
+ 	if (ret) {
+ 		/* Continue if the optional regulator is missing */
+@@ -157,8 +171,14 @@
+ 	cur_freq = clk_get_rate(pfdev->clock);
+ 
+ 	opp = devfreq_recommended_opp(dev, &cur_freq, 0);
+-	if (IS_ERR(opp))
++	if (IS_ERR(opp)) {
++		if (PTR_ERR(opp) == -ENODEV) {
++			dev_warn(dev, "No supported OPP found, continuing without devfreq\n");
++			pfdevfreq->opp_of_table_added = false;
++			return 0;
++		}
+ 		return PTR_ERR(opp);
++	}
+ 
+ 	panfrost_devfreq_profile.initial_freq = cur_freq;
+ 

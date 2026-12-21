@@ -1,0 +1,694 @@
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -183,6 +183,32 @@
+     static const int NB = 7;  // writing, up to 3 queued, drawn ahead through the shader, committed, on screen
+     int fd = -1;
+     Panel p[2];               // [0] = top, [1] = bottom
++    bool single = false;      // true on single-panel handhelds (e.g. RK3562 DSI-1)
++    int physW = 0, physH = 0, rotDeg = 0;
++    int viewW = 0, viewH = 0, mXOff = 0, mYOff = 0;
++    std::atomic<int> single_layout{0};  // 0 = single screen (4:3 centered), 1 = side-by-side (2/3 + 1/3)
++    std::atomic<uint32_t> clear_gen{1};
++    uint32_t buf_gen[NB] = {};
++    std::vector<uint32_t> mcanvas[2];
++    int npanels() const { return single ? 1 : 2; }
++    void single_rects(int layout, int& rx0, int& ry0, int& rw0, int& rh0,
++                      int& rx1, int& ry1, int& rw1, int& rh1) const {
++        if (layout == 0) {
++            rx0 = mXOff; ry0 = mYOff; rw0 = W; rh0 = H;
++            rx1 = ry1 = rw1 = rh1 = 0;
++            return;
++        }
++        rw0 = (viewW * 2) / 3;
++        rh0 = (rw0 * 3) / 4;
++        if (rh0 > viewH) { rh0 = viewH; rw0 = (rh0 * 4) / 3; }
++        rx0 = 0;
++        ry0 = (viewH - rh0) / 2;
++        rw1 = viewW - rw0;
++        rh1 = (rw1 * 3) / 4;
++        if (rh1 > viewH) { rh1 = viewH; rw1 = (rh1 * 4) / 3; }
++        rx1 = rw0;
++        ry1 = (viewH - rh1) / 2;
++    }
+     // F + SELECT: the DS's top screen on the bottom panel and its bottom screen on the top one (the frames' buffers go to
+     // the other planes at the commit; touch follows the DS's bottom screen, see the input loop)
+     std::atomic<bool> swapped{false};
+@@ -549,6 +575,7 @@
+         ip_committed = ip_scanout = ip_sent = ip;
+     }
+     bool comp_open(const char* path) {
++        if (single) return false;
+         if (!comp.attach(path, W, H)) return false;
+         const int pw = comp.pic_w(), ph = comp.pic_h();
+         // RGB565, else XRGB8888 (converted as copied), each tried on both panels' planes (F + SELECT swaps them)
+@@ -635,8 +662,84 @@
+         comp.icon_ns += (uint64_t)(now_us() - t0) * 1000;
+     }
+ 
++    // Sequential write-combining friendly rotated nearest-neighbor blit into a physical dumb buffer.
++    void blit_rot(Buf& dst, const uint32_t* src, int sw, int sh, int spitch_px,
++                  int rx, int ry, int rw, int rh) const {
++        if (!dst.map || sw <= 0 || sh <= 0 || rw <= 0 || rh <= 0) return;
++        static thread_local std::vector<int> lut;
++        static thread_local std::vector<uint32_t> rowbuf;
++        if (rotDeg == 270) {
++            lut.resize((size_t)rh);
++            for (int j = 0; j < rh; j++) lut[j] = (j * sh) / rh;
++            rowbuf.resize((size_t)rh);
++            const int py0 = physH - (rx + rw);
++            const int py1 = physH - 1 - rx;
++            int prev_sx = -1;
++            for (int py = py0; py <= py1; py++) {
++                const int lx = physH - 1 - py;
++                const int sx = ((lx - rx) * sw) / rw;
++                if (sx != prev_sx) {
++                    prev_sx = sx;
++                    for (int j = 0; j < rh; j++) rowbuf[j] = src[(size_t)lut[j] * spitch_px + sx];
++                }
++                memcpy(dst.map + (size_t)py * dst.pitch + (size_t)ry * 4, rowbuf.data(), (size_t)rh * 4);
++            }
++        } else if (rotDeg == 90) {
++            lut.resize((size_t)rh);
++            for (int j = 0; j < rh; j++) lut[j] = (j * sh) / rh;
++            rowbuf.resize((size_t)rh);
++            const int px0 = physW - (ry + rh);
++            int prev_sx = -1;
++            for (int py = rx; py < rx + rw; py++) {
++                const int sx = ((py - rx) * sw) / rw;
++                if (sx != prev_sx) {
++                    prev_sx = sx;
++                    for (int j = 0; j < rh; j++) rowbuf[rh - 1 - j] = src[(size_t)lut[j] * spitch_px + sx];
++                }
++                memcpy(dst.map + (size_t)py * dst.pitch + (size_t)px0 * 4, rowbuf.data(), (size_t)rh * 4);
++            }
++        } else if (rotDeg == 180) {
++            lut.resize((size_t)rw);
++            for (int i = 0; i < rw; i++) lut[i] = (i * sw) / rw;
++            rowbuf.resize((size_t)rw);
++            const int px0 = physW - (rx + rw);
++            const int py0 = physH - (ry + rh);
++            const int py1 = physH - 1 - ry;
++            for (int py = py0; py <= py1; py++) {
++                const int ly = physH - 1 - py;
++                const int sy = ((ly - ry) * sh) / rh;
++                const uint32_t* srow = src + (size_t)sy * spitch_px;
++                for (int i = 0; i < rw; i++) rowbuf[rw - 1 - i] = srow[lut[i]];
++                memcpy(dst.map + (size_t)py * dst.pitch + (size_t)px0 * 4, rowbuf.data(), (size_t)rw * 4);
++            }
++        } else {
++            if (sw == rw && sh == rh) {
++                for (int j = 0; j < rh; j++)
++                    memcpy(dst.map + (size_t)(ry + j) * dst.pitch + (size_t)rx * 4,
++                           src + (size_t)j * spitch_px, (size_t)rw * 4);
++                return;
++            }
++            lut.resize((size_t)rw);
++            for (int i = 0; i < rw; i++) lut[i] = (i * sw) / rw;
++            rowbuf.resize((size_t)rw);
++            for (int j = 0; j < rh; j++) {
++                const int sy = (j * sh) / rh;
++                const uint32_t* srow = src + (size_t)sy * spitch_px;
++                for (int i = 0; i < rw; i++) rowbuf[i] = srow[lut[i]];
++                memcpy(dst.map + (size_t)(ry + j) * dst.pitch + (size_t)rx * 4, rowbuf.data(), (size_t)rw * 4);
++            }
++        }
++    }
++
+     // ---- the in-game menu: its pictures straight onto the panels, then the game's frame back ----
+     bool menu_bufs() {
++        if (single) {
++            for (int i = 0; i < 2; i++)
++                if (mcanvas[i].empty()) mcanvas[i].resize((size_t)W * H, 0);
++            for (int k = 0; k < 2; k++)
++                if (!mbuf[0][k].map && !mkbuf(mbuf[0][k], physW, physH)) return false;
++            return true;
++        }
+         for (auto& pb : mbuf)
+             for (auto& b : pb)
+                 if (!b.map && !mkbuf(b, W, H)) return false;
+@@ -652,14 +755,27 @@
+         if (ret) Log(LogLevel::Warn, "[kms] menu commit failed: %s\n", strerror(errno));
+         return ret == 0;
+     }
+-    void show_menu(int panel, int k) { commit_now(panel, 0, &mbuf[panel][k], nullptr); }
++    void show_menu(int panel, int k) {
++        if (single) {
++            if (panel == 0) return;
++            blit_rot(mbuf[0][k], mcanvas[1].data(), W, H, W, mXOff, mYOff, W, H);
++            commit_now(0, 0, &mbuf[0][k], nullptr);
++            return;
++        }
++        commit_now(panel, 0, &mbuf[panel][k], nullptr);
++    }
+     void show_game() {
+         Lock l(mu);
++        if (single) {
++            if (scanout >= 0) commit_now(0, 0, &buf[0][scanout], nullptr);
++            return;
++        }
+         const int t = swapped ? 1 : 0;   // (what each panel showed; the game's buffers, as swapped, before a first commit)
+         if (scanout >= 0) commit_now(0, 1, scanout_out[0] ? scanout_out[0] : slot(t, scanout), scanout_out[1] ? scanout_out[1] : slot(t ^ 1, scanout));
+     }
+     // the game's top screen as last shown (through the shader, when one is on: #49), at the panel's size (nearest)
+     bool grab_top(uint32_t* dst, int pitch, int w, int h) {
++        if (single) return false;
+         Lock l(mu);
+         if (scanout < 0) return false;
+         const Buf& b = scanout_out[0] ? *scanout_out[0] : *slot(0, scanout);
+@@ -690,7 +806,8 @@
+ 
+     // each panel lit in its mode on its CRTC (with ALLOW_MODESET: the menu may have switched them off on letting go)
+     void add_modeset(drmModeAtomicReq* r) {
+-        for (auto& q : p) {
++        for (int i = 0; i < npanels(); i++) {
++            auto& q = p[i];
+             drmModeAtomicAddProperty(r, q.conn, prop(q.conn, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID"), q.crtc);
+             drmModeAtomicAddProperty(r, q.crtc, prop(q.crtc, DRM_MODE_OBJECT_CRTC, "MODE_ID"), q.mode_blob);
+             drmModeAtomicAddProperty(r, q.crtc, prop(q.crtc, DRM_MODE_OBJECT_CRTC, "ACTIVE"), 1);
+@@ -709,11 +826,12 @@
+             if (!find_panels(top, type)) {
+                 ::close(f);
+                 fd = -1;
++                single = false;
+                 p[0] = p[1] = Panel();
+             }
+         }
+         if (fd < 0) {
+-            Log(LogLevel::Error, "[kms] no DRM device with two connected %s panels\n", type.c_str());
++            Log(LogLevel::Error, "[kms] no DRM device with connected %s panel(s)\n", type.c_str());
+             return false;
+         }
+         // the menu may still be letting go of the device: up to 3 s for DRM master
+@@ -727,7 +845,7 @@
+         }
+         drmModePlaneRes* pres = drmModeGetPlaneResources(fd);
+         if (!pres) return false;
+-        for (int i = 0; i < 2; i++)
++        for (int i = 0; i < npanels(); i++)
+             for (uint32_t j = 0; j < pres->count_planes && !p[i].plane; j++) {
+                 drmModePlane* pl = drmModeGetPlane(fd, pres->planes[j]);
+                 if (pl && (pl->possible_crtcs & (1u << p[i].crtc_idx)) &&
+@@ -736,12 +854,13 @@
+                     p[i].plane = pl->plane_id;
+                 drmModeFreePlane(pl);
+             }
+-        if (!p[0].plane || !p[1].plane) {
+-            Log(LogLevel::Error, "[kms] no primary plane for both panels\n");
++        if (!p[0].plane || (!single && !p[1].plane)) {
++            Log(LogLevel::Error, "[kms] no primary plane for panel(s)\n");
+             drmModeFreePlaneResources(pres);
+             return false;
+         }
+-        for (auto& q : p) {
++        for (int i = 0; i < npanels(); i++) {
++            auto& q = p[i];
+             const uint32_t o = DRM_MODE_OBJECT_PLANE;
+             q.p_fb = prop(q.plane, o, "FB_ID");
+             q.p_crtc = prop(q.plane, o, "CRTC_ID");
+@@ -755,49 +874,73 @@
+             q.p_ch = prop(q.plane, o, "CRTC_H");
+             drmModeCreatePropertyBlob(fd, &q.mode, sizeof q.mode, &q.mode_blob);
+         }
+-        W = p[0].mode.hdisplay;
+-        H = p[0].mode.vdisplay;
+         const drmModeModeInfo& md = p[0].mode;
+         if (md.htotal && md.vtotal) period_us = 1e9 / ((double)md.clock * 1000.0 / (md.htotal * md.vtotal)) / 1000.0;
+         fw = 256 * scale;
+         fh = 192 * scale;
+ 
+-        // can the plane scale a DS-sized buffer to the panel? (VOP2 can; QEMU's virtio GPU can't)
+-        hw = mkbuf(buf[0][0], fw, fh) && mkbuf(buf[1][0], fw, fh);
+-        if (hw) {
+-            drmModeAtomicReq* r = drmModeAtomicAlloc();
+-            add_modeset(r);
+-            for (int i = 0; i < 2; i++) add_plane(r, p[i], buf[i][0]);
+-            hw = drmModeAtomicCommit(fd, r, DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) == 0;
+-            drmModeAtomicFree(r);
+-        }
+-        freebufs();
+-        int bw = fw, bh = fh;
+-        if (!hw) {
+-            k = std::max(1, std::min(W / fw, H / fh));
+-            ox = (W - fw * k) / 2;
+-            oy = (H - fh * k) / 2;
+-            bw = W;
+-            bh = H;
+-        }
+-        for (int s = 0; s < NB; s++)
+-            if (!mkbuf(buf[0][s], bw, bh) || !mkbuf(buf[1][s], bw, bh)) {
+-                Log(LogLevel::Error, "[kms] can't make scanout buffers\n");
+-                drmModeFreePlaneResources(pres);
+-                return false;
++        if (single) {
++            physW = p[0].mode.hdisplay;
++            physH = p[0].mode.vdisplay;
++            const char* erot = getenv("BANANA_ROTATE");
++            rotDeg = (erot && *erot) ? atoi(erot) : (physW < physH ? 270 : 0);
++            if (rotDeg != 0 && rotDeg != 90 && rotDeg != 180 && rotDeg != 270) rotDeg = (physW < physH ? 270 : 0);
++            viewW = (rotDeg == 90 || rotDeg == 270) ? physH : physW;
++            viewH = (rotDeg == 90 || rotDeg == 270) ? physW : physH;
++            H = viewH;
++            W = std::min(viewW, (H * 4) / 3);
++            mXOff = (viewW - W) / 2;
++            mYOff = (viewH - H) / 2;
++            hw = false;
++            const uint32_t cg = clear_gen.load(std::memory_order_relaxed);
++            for (int s = 0; s < NB; s++) {
++                if (!mkbuf(buf[0][s], physW, physH)) {
++                    Log(LogLevel::Error, "[kms] can't make single-panel scanout buffers\n");
++                    drmModeFreePlaneResources(pres);
++                    return false;
++                }
++                buf_gen[s] = cg;
++            }
++        } else {
++            W = p[0].mode.hdisplay;
++            H = p[0].mode.vdisplay;
++            // can the plane scale a DS-sized buffer to the panel? (VOP2 can; QEMU's virtio GPU can't)
++            hw = mkbuf(buf[0][0], fw, fh) && mkbuf(buf[1][0], fw, fh);
++            if (hw) {
++                drmModeAtomicReq* r = drmModeAtomicAlloc();
++                add_modeset(r);
++                for (int i = 0; i < 2; i++) add_plane(r, p[i], buf[i][0]);
++                hw = drmModeAtomicCommit(fd, r, DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) == 0;
++                drmModeAtomicFree(r);
+             }
++            freebufs();
++            int bw = fw, bh = fh;
++            if (!hw) {
++                k = std::max(1, std::min(W / fw, H / fh));
++                ox = (W - fw * k) / 2;
++                oy = (H - fh * k) / 2;
++                bw = W;
++                bh = H;
++            }
++            for (int s = 0; s < NB; s++)
++                if (!mkbuf(buf[0][s], bw, bh) || !mkbuf(buf[1][s], bw, bh)) {
++                    Log(LogLevel::Error, "[kms] can't make scanout buffers\n");
++                    drmModeFreePlaneResources(pres);
++                    return false;
++                }
++        }
+ 
+-        // the first frame (black) on both panels in the mode they have, every other plane on their CRTCs off
++        // the first frame (black) on the panel(s) in the mode they have, every other plane on their CRTCs off
+         drmModeAtomicReq* r = drmModeAtomicAlloc();
+         for (uint32_t j = 0; j < pres->count_planes; j++) {
+             uint32_t id = pres->planes[j];
+-            if (id == p[0].plane || id == p[1].plane) continue;
++            if (id == p[0].plane || (!single && id == p[1].plane)) continue;
+             drmModeAtomicAddProperty(r, id, prop(id, DRM_MODE_OBJECT_PLANE, "FB_ID"), 0);
+             drmModeAtomicAddProperty(r, id, prop(id, DRM_MODE_OBJECT_PLANE, "CRTC_ID"), 0);
+         }
+         drmModeFreePlaneResources(pres);
+         add_modeset(r);
+-        for (int i = 0; i < 2; i++) add_plane(r, p[i], buf[i][0]);
++        for (int i = 0; i < npanels(); i++) add_plane(r, p[i], buf[i][0]);
+         int ret = drmModeAtomicCommit(fd, r, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+         drmModeAtomicFree(r);
+         if (ret) {
+@@ -849,7 +992,14 @@
+             drmModeFreeConnector(c);
+         }
+         drmModeFreeResources(res);
+-        if (found.size() < 2) return false;
++        if (found.empty()) return false;
++        if (found.size() == 1) {
++            single = true;
++            p[0] = found[0].q;
++            p[1] = Panel();
++            return true;
++        }
++        single = false;
+         // the top screen: the named connector, else the second one (as banana-ui)
+         if (!found[0].top && !found[1].top) std::swap(found[0], found[1]);
+         if (found[1].top) std::swap(found[0], found[1]);
+@@ -918,6 +1068,23 @@
+     }
+     // or the finished frame is copied in
+     void write(int s, const uint32_t* top, const uint32_t* bot) {
++        if (single) {
++            Buf& b = buf[0][s];
++            const uint32_t cg = clear_gen.load(std::memory_order_relaxed);
++            if (buf_gen[s] != cg) {
++                memset(b.map, 0, b.size);
++                buf_gen[s] = cg;
++            }
++            const bool swp = swapped.load(std::memory_order_relaxed);
++            const uint32_t* pri = swp ? bot : top;
++            const uint32_t* sec = swp ? top : bot;
++            int rx0, ry0, rw0, rh0, rx1, ry1, rw1, rh1;
++            single_rects(single_layout.load(std::memory_order_relaxed),
++                         rx0, ry0, rw0, rh0, rx1, ry1, rw1, rh1);
++            blit_rot(b, pri, fw, fh, fw, rx0, ry0, rw0, rh0);
++            if (rw1 > 0 && rh1 > 0) blit_rot(b, sec, fw, fh, fw, rx1, ry1, rw1, rh1);
++            return;
++        }
+         const uint32_t* src[2] = {top, bot};
+         for (int i = 0; i < 2; i++) {
+             Buf& b = buf[i][s];
+@@ -986,6 +1153,7 @@
+     int ready = -1;                                // a frame already drawn through the shader: its slot, or -1
+     const Buf* ready_out[2] = {nullptr, nullptr};  // ...and the shader's output for each panel
+     void shader_settings() {  // a change asked for in the in-game menu, and the program made at its first frame
++        if (single) return;
+         std::string want;
+         bool asked = false;
+         {
+@@ -1033,6 +1201,30 @@
+         return comp0 ? out[1] : out[0];
+     }
+     void overlay(const Buf* b) {
++        if (single) {
++            if (b && b->map && bmenu_overlay(nullptr, W, W, H)) {
++                const int rows = bmenu_overlay_rows(W, H);
++                static std::vector<uint32_t> strip;
++                strip.resize((size_t)W * rows);
++                const uint32_t* src32 = (const uint32_t*)b->map;
++                const int pitchW = (int)(b->pitch / 4);
++                for (int y = 0; y < rows; y++) {
++                    const int ly = mYOff + y;
++                    for (int x = 0; x < W; x++) {
++                        const int lx = mXOff + x;
++                        int px = lx, py = ly;
++                        if (rotDeg == 270) { px = ly; py = physH - 1 - lx; }
++                        else if (rotDeg == 90) { px = physW - 1 - ly; py = lx; }
++                        else if (rotDeg == 180) { px = physW - 1 - lx; py = physH - 1 - ly; }
++                        strip[(size_t)y * W + x] = src32[(size_t)py * pitchW + px];
++                    }
++                }
++                bmenu_overlay(strip.data(), W, W, rows);
++                blit_rot(*const_cast<Buf*>(b), strip.data(), W, rows, W, mXOff, mYOff, W, rows);
++                if (touched) touched(b->map);
++            }
++            return;
++        }
+         if (b && b->map && !b->r565) {
+             bmenu_overlay((uint32_t*)b->map, (int)(b->pitch / 4), (int)b->w, (int)b->h);
+             if (touched) touched(b->map);
+@@ -1086,14 +1278,14 @@
+                 send_icon = cip_send_;
+             }
+             drmModeAtomicReq* r = drmModeAtomicAlloc();
+-            for (int i = 0; i < 2; i++) add_plane(r, p[i], *o[i]);
++            for (int i = 0; i < npanels(); i++) add_plane(r, p[i], *o[i]);
+             if (send_icon) add_icon(r, q);
+             int ret = drmModeAtomicCommit(fd, r, DRM_MODE_PAGE_FLIP_EVENT, this);
+             drmModeAtomicFree(r);
+             if (ret && send_icon) {   // the icon's plane refused: the frame goes without it (icon_refused)
+                 const int e = errno;
+                 r = drmModeAtomicAlloc();
+-                for (int i = 0; i < 2; i++) add_plane(r, p[i], *o[i]);
++                for (int i = 0; i < npanels(); i++) add_plane(r, p[i], *o[i]);
+                 ret = drmModeAtomicCommit(fd, r, DRM_MODE_PAGE_FLIP_EVENT, this);
+                 drmModeAtomicFree(r);
+                 Lock l(mu);
+@@ -1143,7 +1335,7 @@
+             ccv.notify_one();
+         } else {
+             drmModeAtomicReq* r = drmModeAtomicAlloc();
+-            for (int i = 0; i < 2; i++) add_plane(r, p[i], *out[i]);
++            for (int i = 0; i < npanels(); i++) add_plane(r, p[i], *out[i]);
+             const bool with_icon = icon_changed();
+             if (with_icon) add_icon(r, ip);
+             int ret = drmModeAtomicCommit(fd, r, DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT, this);
+@@ -1151,14 +1343,14 @@
+             if (ret && with_icon && errno != EBUSY) {   // the icon's plane refused: the frame goes without it
+                 icon_refused(errno);
+                 r = drmModeAtomicAlloc();
+-                for (int i = 0; i < 2; i++) add_plane(r, p[i], *out[i]);
++                for (int i = 0; i < npanels(); i++) add_plane(r, p[i], *out[i]);
+                 ret = drmModeAtomicCommit(fd, r, DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT, this);
+                 drmModeAtomicFree(r);
+                 if (!ret) {
+                     committed = s;
+                     committed_out[0] = out[0];
+                     committed_out[1] = out[1];
+-                    pending = 2;
++                    pending = npanels();
+                     commit_us = now_us();
+                     commit_aim = commit_us <= aim_us[s] ? aim_us[s] : 0;
+                     return true;
+@@ -1175,7 +1367,7 @@
+         ip_committed = ip;
+         ip_sent = ip;
+         ip_known = true;
+-        pending = 2;
++        pending = npanels();
+         const long long t = now_us();
+         commit_us = t;
+         commit_aim = t <= aim_us[s] ? aim_us[s] : 0;   // (one after its deadline is a late frame, not a missed commit)
+@@ -1234,6 +1426,16 @@
+             ll_ready(s);
+             pl_pass.store(0, std::memory_order_relaxed);   // (kms.pace_phase: no pass to keep clear of)
+         }
++        if (single) {
++            const Buf* out[2] = {&buf[0][s], nullptr};
++            overlay(out[0]);
++            if (!commit(s, out)) {
++                Lock l(mu);
++                state[s] = QUEUED;
++                queue.push_front(s);
++            }
++            return;
++        }
+         if (shot.exchange(false)) take_shot(*slot(0, s), *slot(1, s));
+         const Buf* out[2] = {slot(0, s), slot(1, s)};
+         if (gridded[s] && !gpu_dir.empty()) gpu_floor(false);   // (no GPU pass: its clock floor put back)
+@@ -1445,7 +1647,7 @@
+         default: return 0;
+     }
+ }
+-static bool is_hotkey(int code) { return code == BTN_MODE || code == KEY_F1; }
++static bool is_hotkey(int code) { return code == BTN_MODE || code == KEY_F1 || code == KEY_FN || code == KEY_HOME; }
+ 
+ // input.<button> (docs/SETTINGS.md): what each of the pad's buttons does in a game, a DS button (0-11: the bit of
+ // emu.h's Key*) or one of BananaDS's own jobs. F + a button, HOME and the menu's own keys never change, so no setting
+@@ -1495,7 +1697,7 @@
+     return b;
+ }
+ 
+-static std::vector<InputDev> open_inputs(const std::string& touch_name) {
++static std::vector<InputDev> open_inputs(const std::string& touch_name, bool single = false) {
+     std::vector<InputDev> devs;
+     DIR* d = opendir("/dev/input");
+     if (!d) return devs;
+@@ -1515,14 +1717,18 @@
+         bool st = !mt && bit(abs, ABS_X) && bit(abs, ABS_Y) &&
+                   (bit(keys, BTN_TOUCH) || (bit(keys, BTN_LEFT) && !bit(keys, BTN_SOUTH)));
+         if (mt || st) {
+-            // the bottom panel's touchscreen is the DS's; the top one's (the RG DS's) only while the screens are swapped
+-            char link[300], real[PATH_MAX];
+-            snprintf(link, sizeof link, "/sys/class/input/%s/device", e->d_name);
+-            if (touch_name.empty() || !realpath(link, real)) {
+-                ::close(fd);
+-                continue;
++            // the bottom panel's touchscreen is the DS's; in single-panel mode every touchscreen feeds the active view
++            if (single) {
++                dv.panel = 1;
++            } else {
++                char link[300], real[PATH_MAX];
++                snprintf(link, sizeof link, "/sys/class/input/%s/device", e->d_name);
++                if (touch_name.empty() || !realpath(link, real)) {
++                    ::close(fd);
++                    continue;
++                }
++                dv.panel = strstr(real, touch_name.c_str()) ? 1 : 0;
+             }
+-            dv.panel = strstr(real, touch_name.c_str()) ? 1 : 0;
+             dv.touch = true;
+             dv.pointer = st && !bit(keys, BTN_TOUCH);
+             input_absinfo ax{}, ay{};
+@@ -1532,11 +1738,21 @@
+             dv.maxx = ax.maximum;
+             dv.miny = ay.minimum;
+             dv.maxy = ay.maximum;
++            input_absinfo px{}, py{};
++            if (bit(abs, ABS_X) && bit(abs, ABS_Y) &&
++                ioctl(fd, EVIOCGABS(ABS_X), &px) == 0 && ioctl(fd, EVIOCGABS(ABS_Y), &py) == 0) {
++                dv.x = px.value;
++                dv.y = py.value;
++            } else {
++                dv.x = ax.value;
++                dv.y = ay.value;
++            }
+         } else {
+             // the left stick (a pad's ABS_X/ABS_Y) plays the d-pad; the volume keys are only looked at so F + volume
+             // (bananad's brightness) isn't taken for F alone, which opens the menu
+             // (and the lid's hall sensor, SW_LID: the DS's lid; HOME, BTN_Z on an adc-keys device of its own: the menu)
+-            bool any = bit(abs, ABS_HAT0X) || bit(keys, KEY_VOLUMEUP) || bit(sw, SW_LID) || bit(keys, BTN_Z);
++            bool any = bit(abs, ABS_HAT0X) || bit(keys, KEY_VOLUMEUP) || bit(sw, SW_LID) || bit(keys, BTN_Z) ||
++                       bit(keys, 614) || bit(keys, 615);
+             if (bit(abs, ABS_X) && bit(abs, ABS_Y)) {
+                 input_absinfo ax{}, ay{};
+                 ioctl(fd, EVIOCGABS(ABS_X), &ax);
+@@ -1621,7 +1837,7 @@
+         case BTN_DPAD_DOWN: case KEY_DOWN: return BM_DOWN;
+         case BTN_DPAD_LEFT: case KEY_LEFT: return BM_LEFT;
+         case BTN_DPAD_RIGHT: case KEY_RIGHT: return BM_RIGHT;
+-        case BTN_THUMBL: case KEY_F2: case KEY_ESC: return BM_MENU;
++        case BTN_THUMBL: case BTN_MODE: case KEY_FN: case KEY_HOME: case KEY_F1: case KEY_F2: case KEY_ESC: return BM_MENU;
+         default: return -1;
+     }
+ }
+@@ -1695,10 +1911,35 @@
+     return 0;
+ }
+ 
++static void single_touch_logical(const Display& dp, const InputDev& d, double& lx, double& ly) {
++    const double px = d.maxx > d.minx ? (double)(d.x - d.minx) * dp.physW / (d.maxx - d.minx + 1) : d.x;
++    const double py = d.maxy > d.miny ? (double)(d.y - d.miny) * dp.physH / (d.maxy - d.miny + 1) : d.y;
++    if (dp.rotDeg == 270) {
++        lx = dp.physH - 1.0 - py;
++        ly = px;
++    } else if (dp.rotDeg == 90) {
++        lx = py;
++        ly = dp.physW - 1.0 - px;
++    } else if (dp.rotDeg == 180) {
++        lx = dp.physW - 1.0 - px;
++        ly = dp.physH - 1.0 - py;
++    } else {
++        lx = px;
++        ly = py;
++    }
++}
++
+ static int mh_canvas(void* c, int panel, uint32_t** px, int* pitch, int* w, int* h) {
+     Display* dp = ((MenuHost*)c)->dp;
+     if (panel < 0 || panel > 1 || !dp->menu_bufs()) return -1;
+     const int k = dp->mnext[panel];
++    if (dp->single) {
++        *px = dp->mcanvas[panel].data();
++        *pitch = dp->W * 4;
++        *w = dp->W;
++        *h = dp->H;
++        return k;
++    }
+     *px = (uint32_t*)dp->mbuf[panel][k].map;
+     *pitch = (int)dp->mbuf[panel][k].pitch;
+     *w = dp->W;
+@@ -1707,6 +1948,12 @@
+ }
+ static void mh_show(void* c, int panel, int k) {
+     Display* dp = ((MenuHost*)c)->dp;
++    if (dp->single) {
++        if (panel == 0) return;
++        dp->show_menu(panel, k);
++        dp->mnext[1] = k ^ 1;
++        return;
++    }
+     dp->show_menu(panel, k);
+     dp->mnext[panel] = k ^ 1;  // the next picture goes into the other one
+ }
+@@ -1730,8 +1977,16 @@
+                         else if (x.type == EV_SYN && x.code == SYN_REPORT) {
+                             if (d.down && !d.was && d.panel == 1) {  // (the menu is on the bottom panel)
+                                 const Display* dp = m->dp;
+-                                int px = d.maxx > d.minx ? (int)((double)(d.x - d.minx) * dp->W / (d.maxx - d.minx + 1)) : d.x;
+-                                int py = d.maxy > d.miny ? (int)((double)(d.y - d.miny) * dp->H / (d.maxy - d.miny + 1)) : d.y;
++                                int px, py;
++                                if (dp->single) {
++                                    double lx = 0, ly = 0;
++                                    single_touch_logical(*dp, d, lx, ly);
++                                    px = std::clamp((int)(lx - dp->mXOff), 0, dp->W - 1);
++                                    py = std::clamp((int)(ly - dp->mYOff), 0, dp->H - 1);
++                                } else {
++                                    px = d.maxx > d.minx ? (int)((double)(d.x - d.minx) * dp->W / (d.maxx - d.minx + 1)) : d.x;
++                                    py = d.maxy > d.miny ? (int)((double)(d.y - d.miny) * dp->H / (d.maxy - d.miny + 1)) : d.y;
++                                }
+                                 m->q.push_back({BM_EV_TOUCH, 0, 1, px, py});
+                             }
+                             d.was = d.down;
+@@ -2057,7 +2312,7 @@
+     // kms.commit_thread (Display::committer): blocking commits on a real-time thread of their own. auto (the default):
+     // at render.scale 3 and 4, where every core is busy (2x as before: nonblocking commits from this thread)
+     const std::string ct = cfg.str("kms.commit_thread", "auto");
+-    if (ct == "on" || ct == "1" || (ct == "auto" && emu.scale() >= 3)) {
++    if (!dp.single && (ct == "on" || ct == "1" || (ct == "auto" && emu.scale() >= 3))) {
+         dp.cthread_start();
+         Log(LogLevel::Info, "[kms] commits on a thread of their own (blocking, SCHED_FIFO 6)\n");
+     }
+@@ -2089,12 +2344,16 @@
+             Log(LogLevel::Info, "[kms] rgb565: %s\n", dp.rgb565 ? "frames drawn as RGB565 (16-bit) while no shader is on" :
+                 !dp.direct ? "no (frames copied, not drawn straight in): 32-bit" : "no (run-ahead): 32-bit");
+     }
+-    Log(LogLevel::Info, "[kms] %s top, %s bottom, %dx%d at %.3f Hz; %dx%d frames %s, scaled by %s\n",
+-        dp.p[0].name.c_str(), dp.p[1].name.c_str(), dp.W, dp.H, 1e6 / dp.period_us, dp.fw, dp.fh,
+-        dp.direct ? "drawn straight into the scanout buffers" : "copied into the scanout buffers",
+-        dp.hw ? "the display plane" : "the CPU");
++    if (dp.single)
++        Log(LogLevel::Info, "[kms] single-panel %s (%dx%d rot %d -> %dx%d) at %.3f Hz; %dx%d frames\n",
++            dp.p[0].name.c_str(), dp.physW, dp.physH, dp.rotDeg, dp.viewW, dp.viewH, 1e6 / dp.period_us, dp.fw, dp.fh);
++    else
++        Log(LogLevel::Info, "[kms] %s top, %s bottom, %dx%d at %.3f Hz; %dx%d frames %s, scaled by %s\n",
++            dp.p[0].name.c_str(), dp.p[1].name.c_str(), dp.W, dp.H, 1e6 / dp.period_us, dp.fw, dp.fh,
++            dp.direct ? "drawn straight into the scanout buffers" : "copied into the scanout buffers",
++            dp.hw ? "the display plane" : "the CPU");
+     start_mark("display open");
+-    std::vector<InputDev> devs = open_inputs(touch);
++    std::vector<InputDev> devs = open_inputs(touch, dp.single);
+     start_mark("inputs");
+ 
+     // power.cpu_latency_us: hold the cores out of idle states slower to leave than this while the game runs (PM QoS,
+@@ -2558,7 +2817,7 @@
+     // kms.shader: its program made now, on this thread (GL's), while the emulator's thread runs the game's first frame.
+     // Made at the first commit instead, it came after that frame: ~135 ms more before the first picture on an RG DS Plus
+     // (log.time's "[start] shader: start" after "first frame: emulated")
+-    dp.shader_settings();
++    if (!dp.single) dp.shader_settings();
+ 
+     // kms.rt: the presenter at SCHED_FIFO 5, below the sound thread (10), as dsflip's below its audio pump. Set after
+     // the other threads are started (a new thread takes its creator's policy), and dropped again before the quit's
+@@ -2730,6 +2989,32 @@
+                         else if (x.type == EV_KEY && (x.code == BTN_TOUCH || (d.pointer && x.code == BTN_LEFT)))
+                             d.down = x.value != 0;
+                         else if (x.type == EV_SYN && x.code == SYN_REPORT) {
++                            if (dp.single) {
++                                if (d.down) {
++                                    double lx = 0, ly = 0;
++                                    single_touch_logical(dp, d, lx, ly);
++                                    int rx0, ry0, rw0, rh0, rx1, ry1, rw1, rh1;
++                                    dp.single_rects(dp.single_layout.load(std::memory_order_relaxed),
++                                                    rx0, ry0, rw0, rh0, rx1, ry1, rw1, rh1);
++                                    const bool swp = dp.swapped.load(std::memory_order_relaxed);
++                                    const int bx = swp ? rx0 : rx1;
++                                    const int by = swp ? ry0 : ry1;
++                                    const int bw = swp ? rw0 : rw1;
++                                    const int bh = swp ? rh0 : rh1;
++                                    if (bw > 0 && bh > 0 && lx >= bx && lx < bx + bw && ly >= by && ly < by + bh) {
++                                        int tx = std::clamp((int)((lx - bx) * 256 / bw), 0, 255);
++                                        int ty = std::clamp((int)((ly - by) * 192 / bh), 0, 191);
++                                        in_touch = ty << 16 | tx;
++                                        if (!d.was) Log(LogLevel::Info, "[touch] down at %d,%d -> %d,%d on the DS\n", (int)lx, (int)ly, tx, ty);
++                                    } else if (d.was) {
++                                        in_touch = -1;
++                                    }
++                                } else if (d.was) {
++                                    in_touch = -1;
++                                }
++                                d.was = d.down;
++                                continue;
++                            }
+                             if (d.panel != (dp.swapped ? 0 : 1)) {  // not the panel the DS's bottom screen is on
+                                 if (d.was) in_touch = -1;          // (a press held across F + SELECT: let go)
+                                 d.was = false;
+@@ -2815,6 +3100,19 @@
+                         }
+                         continue;
+                     }
++                    if (dp.single && (x.code == 615 || x.code == 614)) {
++                        if (x.value) {
++                            if (x.code == 615) {
++                                swap_toggle(dp, mh.rom);
++                            } else {
++                                const int nl = dp.single_layout.load(std::memory_order_relaxed) ^ 1;
++                                dp.single_layout.store(nl, std::memory_order_relaxed);
++                                dp.clear_gen.fetch_add(1, std::memory_order_relaxed);
++                                bmenu_popup(nl ? "Side-by-side" : "Single screen", "FN2 layout  FN1/L2 swap", 1800);
++                            }
++                        }
++                        continue;
++                    }
+                     if (x.code == KEY_ESC && x.value) g_quit = true;
+                     const int p = pad_index(x.code);
+                     if (p < 0) continue;

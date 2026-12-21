@@ -37,7 +37,9 @@ endef
 BANANADS_POST_PATCH_HOOKS += BANANADS_MELONDS_PATCH
 
 # The handhelds' build (BananaDS's docs/BANANALINUX.md, B1): melonDS's JIT, no SDL window, ALSA, the KMS frontend,
-# no LAN play (libenet), tuned for the Cortex-A55 with link-time optimization
+# no LAN play (libenet), tuned for the Cortex-A55 (or Cortex-A53 on RK3562) with link-time optimization
+BANANADS_CPU = $(if $(BR2_cortex_a53),cortex-a53,cortex-a55)
+
 BANANADS_CONF_OPTS = \
 	-DBANANADS_MELONDS_DIR=$(@D)/melonds \
 	-DBANANADS_MELONDS_PATCHES=OFF \
@@ -46,8 +48,12 @@ BANANADS_CONF_OPTS = \
 	-DBANANADS_ALSA=ON \
 	-DBANANADS_KMS=ON \
 	-DBANANADS_LAN=OFF \
-	-DBANANADS_CPU=cortex-a55 \
+	-DBANANADS_CPU=$(BANANADS_CPU) \
 	-DBANANADS_LTO=ON
+
+ifeq ($(BR2_cortex_a53),y)
+BANANADS_CONF_OPTS += -DBANANADS_PGO=off
+endif
 
 # link-time optimization needs an archiver that indexes LTO objects: the external toolchain's own gcc-ar and
 # gcc-ranlib (host/bin's names for them go through the compiler wrapper)

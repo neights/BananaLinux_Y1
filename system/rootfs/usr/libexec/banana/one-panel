@@ -7,6 +7,7 @@
 #   one_panel_restore
 ONE_PANEL_BL=
 one_panel_dark() {
+    [ "$(/usr/libexec/banana/board 2>/dev/null)" = roy01c ] && { ONE_PANEL_BL=; return 0; }
     local DT=/proc/device-tree DSI CONN PH b
     case $1 in top) DSI=fe060000 CONN=DSI-1 ;; *) DSI=fe070000 CONN=DSI-2 ;; esac
     PH=$(od -An -tx1 $DT/dsi@$DSI/panel@0/backlight 2>/dev/null | tr -d ' \n')

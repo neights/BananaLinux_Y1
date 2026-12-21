@@ -8,6 +8,7 @@ MENU=0
 [ "$1" = --menu ] && { MENU=1; unset BANANA_SYSTEM; }
 ROM=$2
 CORE=/usr/lib/libretro/$1_libretro.so
+BOARD=$(/usr/libexec/banana/board 2>/dev/null)
 # setting <key>: the card's value, else the image's template (a card from an older Banana, or a line taken out)
 setting() {
     v=$(sed -n "/^ *$1 *= */{s///;h};\${x;p}" /data/banana/settings.conf 2>/dev/null)
@@ -76,7 +77,9 @@ n64|psx|"") ;;
         [ "$BANANA_SYSTEM" = snes ] && { c=$(pg core); [ -n "$c" ] || c=$(setting core.snes); [ "$c" = bananasnes ]; } && bf=1
         # (RetroAchievements in Hardcore: RetroArch, which retroachievements.org knows; an unknown client's hardcore
         # unlocks are only accepted with its warning)
-        grep -q '^cheevos_hardcore_mode_enable = "true"' /data/retroarch/retroarch.cfg 2>/dev/null && bf=0 ;;
+        grep -q '^cheevos_hardcore_mode_enable = "true"' /data/retroarch/retroarch.cfg 2>/dev/null && bf=0
+        # ROY01C's single panel needs 270-degree CCW rotation, which RetroArch handles via video_rotation
+        [ "$BOARD" = roy01c ] && bf=0 ;;
     esac
     # (the program in /usr/bin; beside the launchers in a test deploy, which can only replace whole folders)
     bfbin=/usr/bin/bananafront; [ -x $bfbin ] || bfbin=/usr/libexec/banana/bananafront
@@ -507,6 +510,7 @@ MON=$(sed -n '/^video_monitor_index = "\([0-9]\)"/{s//\1/;h};${x;p}' $CFG)
 # general one (Other systems > Screen, retroarch.cfg's). With the game panel banana-ui lent the right one already
 SMON=${MON:-2}
 case $BANANA_SYSTEM in ?*) case $(own ra_screen) in top) SMON=2 ;; bottom) SMON=1 ;; esac ;; esac
+[ "$BOARD" = roy01c ] && SMON=1
 if [ -n "$BANANA_DRM_LEASE_FD" ]; then
     # the game panel (banana-ui keeps the other panel): RetroArch draws on the panel it was lent (a DRM lease, its
     # only connector, so monitor 1, through banana-leaseshim.so), takes banana-ui's tiles as commands on its stdin,

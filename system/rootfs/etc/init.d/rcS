@@ -2,6 +2,7 @@
 # Banana's whole boot. Everything the menu needs is built into the kernel (panels, buttons, touch, sound), so
 # there is nothing to wait for here but the data partition; Wi-Fi and the clock come up in the background.
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+[ -f /etc/banana/env ] && . /etc/banana/env
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 # the crash records of the last reset, in RAM (ramoops): mounted early so boot-log, 20 s in, finds them; a kernel
@@ -145,7 +146,11 @@ mark "rcS: bananad ready"
     hwclock -s 2>/dev/null
     # the GPU (SuperDrastic's shaders, RetroArch's GLES) and the Wi-Fi: modules, and with no udev nothing loads a
     # module by itself (bananad loads USB devices' drivers as they come)
-    modprobe -a panfrost rtw88_8821cs 2>/dev/null
+    if [ "$(/usr/libexec/banana/board 2>/dev/null)" = roy01c ]; then
+        modprobe -a panfrost 2>/dev/null
+    else
+        modprobe -a panfrost rtw88_8821cs 2>/dev/null
+    fi
     # Wi-Fi when there is a network to join and the settings screen didn't switch it off (Settings > Network
     # starts it to search when there is none yet)
     if [ -f /data/banana/wifi.conf ] && ! grep -q '^ *wifi *= *off' /data/banana/settings.conf 2>/dev/null; then

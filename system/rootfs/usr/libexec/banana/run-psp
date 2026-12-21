@@ -49,6 +49,12 @@ case $SCREEN in
 bottom) export SDL_KMSDRM_FIRST=${BANANA_BOTTOM:-DSI-1} ;;
 *) SCREEN=top; export SDL_KMSDRM_FIRST=${BANANA_TOP:-DSI-2} ;;
 esac
+BOARD=$(/usr/libexec/banana/board 2>/dev/null)
+if [ "$BOARD" = roy01c ]; then
+    SCREEN=top
+    export SDL_KMSDRM_FIRST=${BANANA_TOP:-DSI-1}
+    export BANANA_ROTATE=${BANANA_ROTATE:-270}
+fi
 echo "run-psp: on the $SCREEN screen ($SDL_KMSDRM_FIRST)" >&2
 
 # RetroAchievements: the account from the setup (banana/accounts.conf), as RetroArch's, for PPSSPP's own client.
@@ -81,8 +87,12 @@ if [ -n "$u" ]; then
 fi	# (no account in the setup: PPSSPP's as it is, a login in its own menu kept)
 
 # the pad: PPSSPP's own database line for it (assets/gamecontrollerdb.txt), with F (button 10) as the guide button
-# the hotkeys are made with
-export SDL_GAMECONTROLLERCONFIG="190000004b4800000111000000010000,RetroGame Joypad,a:b1,b:b0,back:b8,guide:b10,dpdown:b14,dpleft:b15,dpright:b16,dpup:b13,leftshoulder:b4,leftstick:b11,lefttrigger:b6,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b12,righttrigger:b7,rightx:a2,righty:a3,start:b9,x:b2,y:b3,platform:Linux,"
+# the hotkeys are made with (or ROY01C's play_joystick with M/KEY_FN as button 13)
+if [ "$BOARD" = roy01c ]; then
+    export SDL_GAMECONTROLLERCONFIG="19000f6a706c61795f6a6f7973746900,play_joystick,a:b1,b:b0,back:b8,guide:b13,dpdown:b15,dpleft:b16,dpright:b17,dpup:b14,leftshoulder:b4,leftstick:b11,lefttrigger:b6,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b12,righttrigger:b7,rightx:a3,righty:a4,start:b9,x:b2,y:b3,platform:Linux,"
+else
+    export SDL_GAMECONTROLLERCONFIG="190000004b4800000111000000010000,RetroGame Joypad,a:b1,b:b0,back:b8,guide:b10,dpdown:b14,dpleft:b15,dpright:b16,dpup:b13,leftshoulder:b4,leftstick:b11,lefttrigger:b6,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b12,righttrigger:b7,rightx:a2,righty:a3,start:b9,x:b2,y:b3,platform:Linux,"
+fi
 mkdir -p $HOME
 if [ -n "$BANANA_DRM_LEASE_FD" ]; then
     # the game panel (Settings > Other systems > Second screen, banana-ui keeps the other panel): PPSSPP draws on the

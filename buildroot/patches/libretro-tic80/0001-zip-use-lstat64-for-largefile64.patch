@@ -1,0 +1,14 @@
+--- a/vendor/zip/src/zip.c
++++ b/vendor/zip/src/zip.c
+@@ -208,7 +208,11 @@
+         *p = '/';
+       }
+ 
++#ifdef __USE_LARGEFILE64
++      if (lstat64(npath, &st) < 0) {
++#else
+       if (lstat(npath, &st) < 0) {
++#endif
+         if (MZ_MKDIR(npath) == -1) {
+           if (errno != EEXIST) {
+             return ZIP_EMKDIR;

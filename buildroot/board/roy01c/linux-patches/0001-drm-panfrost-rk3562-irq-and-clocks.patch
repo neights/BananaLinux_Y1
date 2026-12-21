@@ -1,0 +1,95 @@
+diff -ruN a/ b/drivers/gpu/drm/panfrost/panfrost_device.c
+--- a/drivers/gpu/drm/panfrost/panfrost_device.c	2025-09-01 19:22:35.000000000 +0800
++++ b/drivers/gpu/drm/panfrost/panfrost_device.c	2026-12-19 23:21:23.720833514 +0800
+@@ -69,8 +69,29 @@
+ 			goto disable_clock;
+ 	}
+ 
++	{
++		static const char * const extra_names[3] = { "clk_gpu", "clk_gpu_brg", "aclk_gpu" };
++		for (int i = 0; i < 3; i++) {
++			struct clk *clk = devm_clk_get_optional(pfdev->dev, extra_names[i]);
++			if (IS_ERR(clk)) {
++				err = PTR_ERR(clk);
++				goto disable_extra;
++			}
++			if (clk) {
++				err = clk_prepare_enable(clk);
++				if (err)
++					goto disable_extra;
++				pfdev->extra_clocks[i] = clk;
++			}
++		}
++	}
++
+ 	return 0;
+ 
++disable_extra:
++	for (int i = 2; i >= 0; i--)
++		clk_disable_unprepare(pfdev->extra_clocks[i]);
++	clk_disable_unprepare(pfdev->bus_clock);
+ disable_clock:
+ 	clk_disable_unprepare(pfdev->clock);
+ 
+@@ -79,6 +100,8 @@
+ 
+ static void panfrost_clk_fini(struct panfrost_device *pfdev)
+ {
++	for (int i = 2; i >= 0; i--)
++		clk_disable_unprepare(pfdev->extra_clocks[i]);
+ 	clk_disable_unprepare(pfdev->bus_clock);
+ 	clk_disable_unprepare(pfdev->clock);
+ }
+diff -ruN a/ b/drivers/gpu/drm/panfrost/panfrost_device.h
+--- a/drivers/gpu/drm/panfrost/panfrost_device.h	2025-09-01 19:22:35.000000000 +0800
++++ b/drivers/gpu/drm/panfrost/panfrost_device.h	2026-12-19 23:21:23.713833347 +0800
+@@ -85,6 +85,7 @@
+ 	void __iomem *iomem;
+ 	struct clk *clock;
+ 	struct clk *bus_clock;
++	struct clk *extra_clocks[3];
+ 	struct regulator_bulk_data *regulators;
+ 	struct reset_control *rstc;
+ 	/* pm_domains for devices with more than one. */
+diff -ruN a/ b/drivers/gpu/drm/panfrost/panfrost_gpu.c
+--- a/drivers/gpu/drm/panfrost/panfrost_gpu.c	2025-09-01 19:22:35.000000000 +0800
++++ b/drivers/gpu/drm/panfrost/panfrost_gpu.c	2026-12-19 23:21:23.721833537 +0800
+@@ -420,7 +420,9 @@
+ 
+ 	dma_set_max_seg_size(pfdev->dev, UINT_MAX);
+ 
+-	irq = platform_get_irq_byname(to_platform_device(pfdev->dev), "gpu");
++	irq = platform_get_irq_byname_optional(to_platform_device(pfdev->dev), "gpu");
++	if (irq <= 0)
++		irq = platform_get_irq_byname(to_platform_device(pfdev->dev), "GPU");
+ 	if (irq <= 0)
+ 		return -ENODEV;
+ 
+diff -ruN a/ b/drivers/gpu/drm/panfrost/panfrost_job.c
+--- a/drivers/gpu/drm/panfrost/panfrost_job.c	2025-09-01 19:22:35.000000000 +0800
++++ b/drivers/gpu/drm/panfrost/panfrost_job.c	2026-12-19 23:21:23.721833537 +0800
+@@ -809,7 +809,9 @@
+ 	INIT_WORK(&pfdev->reset.work, panfrost_reset_work);
+ 	spin_lock_init(&js->job_lock);
+ 
+-	js->irq = platform_get_irq_byname(to_platform_device(pfdev->dev), "job");
++	js->irq = platform_get_irq_byname_optional(to_platform_device(pfdev->dev), "job");
++	if (js->irq <= 0)
++		js->irq = platform_get_irq_byname(to_platform_device(pfdev->dev), "JOB");
+ 	if (js->irq <= 0)
+ 		return -ENODEV;
+ 
+diff -ruN a/ b/drivers/gpu/drm/panfrost/panfrost_mmu.c
+--- a/drivers/gpu/drm/panfrost/panfrost_mmu.c	2025-09-01 19:22:35.000000000 +0800
++++ b/drivers/gpu/drm/panfrost/panfrost_mmu.c	2026-12-19 23:21:23.722833561 +0800
+@@ -759,7 +759,9 @@
+ {
+ 	int err, irq;
+ 
+-	irq = platform_get_irq_byname(to_platform_device(pfdev->dev), "mmu");
++	irq = platform_get_irq_byname_optional(to_platform_device(pfdev->dev), "mmu");
++	if (irq <= 0)
++		irq = platform_get_irq_byname(to_platform_device(pfdev->dev), "MMU");
+ 	if (irq <= 0)
+ 		return -ENODEV;
+ 

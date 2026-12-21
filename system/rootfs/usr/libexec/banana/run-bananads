@@ -41,7 +41,11 @@ fi
 if ! has render.scale; then
     dcfg=/data/drastic/config/drastic.cfg; [ -f $dcfg ] || dcfg=/usr/share/drastic/config/drastic.cfg
     hires=$(sed -n '/^ *hires_3d *= */{s///p;q}' $dcfg 2>/dev/null)
-    [ "$hires" = 0 ] && echo "render.scale = 1" >> $C || echo "render.scale = 2" >> $C
+    if [ "$hires" = 0 ] || [ "$(/usr/libexec/banana/board 2>/dev/null)" = roy01c ]; then
+        echo "render.scale = 1" >> $C
+    else
+        echo "render.scale = 2" >> $C
+    fi
 fi
 # Timing's Fast (core.slice = auto, the 2x default before 0.4.0) broke games (Golden Sun: Dark Dawn drew no 3D world):
 # a card that has it gets Accurate once; choosing Fast again afterwards is kept

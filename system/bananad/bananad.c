@@ -543,7 +543,7 @@ static const char *key_name(int code)
 	case KEY_POWER: return "power"; case KEY_VOLUMEUP: return "volume-up"; case KEY_VOLUMEDOWN: return "volume-down";
 	case BTN_SOUTH: return "b"; case BTN_EAST: return "a";	/* (the RG DS pad: A is BTN_EAST, B BTN_SOUTH, as banana-ui reads them) */ case BTN_NORTH: return "x"; case BTN_WEST: return "y";
 	case BTN_TL: return "l"; case BTN_TR: return "r"; case BTN_TL2: return "l2"; case BTN_TR2: return "r2";
-	case BTN_SELECT: return "select"; case BTN_START: return "start"; case BTN_MODE: return "f"; case BTN_Z: return "back";
+	case BTN_SELECT: return "select"; case BTN_START: return "start"; case BTN_MODE: case KEY_FN: return "f"; case BTN_Z: return "back";
 	case BTN_THUMBL: return "l3"; case BTN_THUMBR: return "r3";
 	case BTN_DPAD_UP: return "up"; case BTN_DPAD_DOWN: return "down"; case BTN_DPAD_LEFT: return "left"; case BTN_DPAD_RIGHT: return "right";
 	}
@@ -1437,6 +1437,20 @@ static int bt_audio_read(void)
 }
 
 /* the cards by what they are, from /proc/asound/cards (" 0 [rk817hp ]: simple-card - rk817_hp") */
+static int is_roy01c(void)
+{
+	static int cached = -1;
+	if (cached >= 0) return cached;
+	char buf[32] = "";
+	FILE *f = fopen("/etc/banana/board", "r");
+	if (f) {
+		if (!fgets(buf, sizeof buf, f)) buf[0] = 0;
+		fclose(f);
+	}
+	cached = strncmp(buf, "roy01c", 6) == 0;
+	return cached;
+}
+
 static void audio_find_cards(void)
 {
 	FILE *f = fopen("/proc/asound/cards", "r");
@@ -1544,7 +1558,12 @@ static void audio_route(void)
 	f = fopen("/run/banana/mixer.new", "w");
 	if (f) {
 		if (bt) fprintf(f, "bluealsa %s\n", bt_pcm);	/* (the volume script: the headphones' own volume) */
-		else fprintf(f, "%d %s\n", card_play, strcmp(cfg.mixer, "auto") ? cfg.mixer : card_play == card_speaker ? "PCM" : "Master");
+		else {
+			const char *ctl = strcmp(cfg.mixer, "auto") ? cfg.mixer
+				: card_play == card_speaker ? "PCM"
+				: is_roy01c() ? "DAC Playback" : "Master";
+			fprintf(f, "%d %s\n", card_play, ctl);
+		}
 		fclose(f);
 		rename("/run/banana/mixer.new", "/run/banana/mixer");
 	}
@@ -1568,8 +1587,20 @@ static void audio_setup(void)
 	char c[16];
 	snprintf(c, sizeof c, "%d", card_codec);
 	/* the rk817's output path: HP drives both its jack and (on the RG DS) the speaker amplifier */
-	char *argv[] = { "amixer", "-q", "-c", c, "sset", "Playback Mux", "HP", NULL };
-	run(argv);
+	if (is_roy01c()) {
+		char *path[] = { "amixer", "-q", "-c", c, "cset", "name=Playback Path", "HP", NULL };
+		char *gain[] = { "amixer", "-q", "-c", c, "cset", "name=HP Output Gain", "2", NULL };
+		char *mic[]  = { "amixer", "-q", "-c", c, "cset", "name=Capture MIC Path", "Main Mic", NULL };
+		char *res[]  = { "amixer", "-q", "-c", c, "cset", "name=Resume Path", "ON", NULL };
+		run(path); run(gain); run(mic); run(res);
+		if (access("/data/banana/asound.state", R_OK) != 0) {
+			char *vol[] = { "amixer", "-q", "-c", c, "cset", "name=DAC Playback Volume", "252,252", NULL };
+			run(vol);
+		}
+	} else {
+		char *argv[] = { "amixer", "-q", "-c", c, "sset", "Playback Mux", "HP", NULL };
+		run(argv);
+	}
 	/* the microphone (#14): the rk817's "Master" is the DAC's volume AND the ADC's, and the volume keys set both, so
 	 * with the volume down the games heard next to nothing (a card saved at volume 0 recorded at -95 dB, at 43% at
 	 * -54 dB). The ADC at 0 dB always (the volume script changes playback only now), and the preamp at mic_gain: a
@@ -2168,14 +2199,14 @@ static void read_held(void)
 		FILE *f = fopen(test_keys, "r");
 		if (!f) return;
 		known = 1;
-		for (int c; fscanf(f, "%d", &c) == 1; ) { power |= c == KEY_POWER; fn |= c == BTN_MODE; sel |= c == BTN_SELECT; }
+		for (int c; fscanf(f, "%d", &c) == 1; ) { power |= c == KEY_POWER; fn |= (c == BTN_MODE || c == KEY_FN); sel |= c == BTN_SELECT; }
 		fclose(f);
 	}
 	for (int i = 0; i < ndev && !test_keys; i++) {
 		unsigned long keys[(KEY_CNT + 8 * sizeof(long) - 1) / (8 * sizeof(long))] = { 0 };
 		if (ioctl(devfd[i], EVIOCGKEY(sizeof keys), keys) < 0) continue;
 		known = 1;
-		power |= test_bit(keys, KEY_POWER); fn |= test_bit(keys, BTN_MODE); sel |= test_bit(keys, BTN_SELECT);
+		power |= test_bit(keys, KEY_POWER); fn |= test_bit(keys, BTN_MODE) || test_bit(keys, KEY_FN); sel |= test_bit(keys, BTN_SELECT);
 	}
 	if (!known) return;
 	if (power_down && !power) { power_down = 0; say("the power button's release was lost while the input devices were opened again: not held"); }
@@ -2296,7 +2327,7 @@ static void handle(const struct input_event *e)
 		last_repeat = now;
 	}
 	switch (e->code) {
-	case BTN_MODE: fn_held = e->value; break;
+	case BTN_MODE: case KEY_FN: fn_held = e->value; break;
 	/* (with F held they are RetroArch's own hotkeys: F + L2 rewinds) */
 	case BTN_TL2: if (e->value == 1 && !fn_held) ra_button("l2"); break;
 	case BTN_TR2: if (e->value == 1 && !fn_held) ra_button("r2"); break;

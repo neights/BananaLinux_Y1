@@ -124,14 +124,25 @@ namespace banana
 		return plane;
 	}
 
+	static int configuredRotate(int physW, int physH)
+	{
+		const char* env = getenv("BANANA_ROTATE");
+		if (env && *env)
+		{
+			int deg = atoi(env);
+			if (deg == 0 || deg == 90 || deg == 180 || deg == 270) return deg;
+		}
+		return physW < physH ? 270 : 0;
+	}
+
 	bool Display::makeBuf(Buf& b)
 	{
 		drm_mode_create_dumb c = {};
-		c.width = W; c.height = H; c.bpp = 32;
+		c.width = physW; c.height = physH; c.bpp = 32;
 		if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &c)) return false;
 		b.handle = c.handle; b.pitch = c.pitch; b.size = c.size;
 		uint32_t handles[4] = { b.handle }, pitches[4] = { b.pitch }, offsets[4] = { 0 };
-		if (drmModeAddFB2(fd, W, H, 0x34325258 /* XR24 */, handles, pitches, offsets, &b.fb, 0)) return false;
+		if (drmModeAddFB2(fd, physW, physH, 0x34325258 /* XR24 */, handles, pitches, offsets, &b.fb, 0)) return false;
 		drm_mode_map_dumb m = {};
 		m.handle = b.handle;
 		if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &m)) return false;
@@ -150,6 +161,15 @@ namespace banana
 		b = Buf();
 	}
 
+	void Display::setActiveScreen(int s)
+	{
+		s = s ? 1 : 0;
+		if (activeScr == s) return;
+		activeScr = s;
+		if (panelCount == 1)
+			p[0].missed[0] = p[0].missed[1] = Damage{ 0, 0, W, H };
+	}
+
 	bool Display::open(const std::string& top, std::string& err)
 	{
 		close();
@@ -163,14 +183,17 @@ namespace banana
 		std::sort(cards.begin(), cards.end());
 		// the panels' connector type from the top one's name ("DSI-2"; "Virtual-2" on QEMU's virtio GPU)
 		std::string type = top.substr(0, top.find('-'));
-		err = "no DRM device with two connected " + type + " panels";
+		err = "no DRM device with connected " + type + " panels";
+		struct Found { uint32_t conn, crtc; drmModeModeInfo mode; bool top; std::vector<drmModeModeInfo> modes; std::string name; };
+		std::string singlePath;
+		Found singleFound = {};
+		bool haveSingle = false;
 		for (auto& path : cards)
 		{
 			int f = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
 			if (f < 0) continue;
 			drmModeRes* res = drmModeGetResources(f);
 			if (!res) { ::close(f); continue; }
-			struct Found { uint32_t conn, crtc; drmModeModeInfo mode; bool top; std::vector<drmModeModeInfo> modes; std::string name; };
 			std::vector<Found> found;
 			std::vector<uint32_t> used;
 			for (int i = 0; i < res->count_connectors && found.size() < 2; i++)
@@ -209,6 +232,12 @@ namespace banana
 				drmModeFreeConnector(c);
 			}
 			drmModeFreeResources(res);
+			if (found.size() == 1)
+			{
+				if (!haveSingle) { singlePath = path; singleFound = found[0]; haveSingle = true; }
+				::close(f);
+				continue;
+			}
 			if (found.size() < 2) { ::close(f); continue; }
 			// screen 0 is the top panel: the named connector, else the second one
 			if (!found[0].top && !found[1].top) std::swap(found[0], found[1]);
@@ -229,7 +258,9 @@ namespace banana
 			// as its modesets are queued (a second at most)
 			masterAtOpen = handOver;
 			for (int t = 0; !handOver && t < 100; t++) { if (drmSetMaster(fd) == 0) { masterAtOpen = true; break; } usleep(10000); }
-			W = found[0].mode.hdisplay; H = found[0].mode.vdisplay;
+			panelCount = 2;
+			physW = W = found[0].mode.hdisplay; physH = H = found[0].mode.vdisplay;
+			rotDeg = 0; xOff = 0; yOff = 0;
 			for (int s = 0; s < 2; s++)
 			{
 				p[s] = Panel();
@@ -242,10 +273,49 @@ namespace banana
 			if (!lightBoth() && !handOver) restore();
 			return true;
 		}
+		if (haveSingle)
+		{
+			int f = ::open(singlePath.c_str(), O_RDWR | O_CLOEXEC);
+			if (f >= 0)
+			{
+				fd = f;
+				masterAtOpen = handOver;
+				for (int t = 0; !handOver && t < 100; t++) { if (drmSetMaster(fd) == 0) { masterAtOpen = true; break; } usleep(10000); }
+				panelCount = 1;
+				physW = singleFound.mode.hdisplay;
+				physH = singleFound.mode.vdisplay;
+				rotDeg = configuredRotate(physW, physH);
+				const int viewW = (rotDeg == 90 || rotDeg == 270) ? physH : physW;
+				const int viewH = (rotDeg == 90 || rotDeg == 270) ? physW : physH;
+				if (viewW * 3 > viewH * 4)
+				{
+					W = (viewH * 4) / 3; H = viewH;
+					xOff = (viewW - W) / 2; yOff = 0;
+				}
+				else if (viewW * 3 < viewH * 4)
+				{
+					W = viewW; H = (viewW * 3) / 4;
+					xOff = 0; yOff = (viewH - H) / 2;
+				}
+				else
+				{
+					W = viewW; H = viewH;
+					xOff = 0; yOff = 0;
+				}
+				p[0] = Panel(); p[1] = Panel();
+				p[0].conn = singleFound.conn; p[0].crtc = singleFound.crtc;
+				p[0].connName = singleFound.name;
+				memcpy(p[0].mode, &singleFound.mode, sizeof p[0].mode);
+				if (!makeBuf(p[0].buf[0]) || !makeBuf(p[0].buf[1])) { err = "can't make scanout buffers"; close(); return false; }
+				p[0].missed[0] = p[0].missed[1] = Damage{ 0, 0, W, H };
+				if (!lightBoth() && !handOver) restore();
+				return true;
+			}
+		}
 		return false;
 	}
 
-	// Both panels lit at the same time. At the boot they are off, and lighting one sleeps ~200 ms in the panel driver
+	// Both panels (or the single panel) lit at the same time. At the boot they are off, and lighting one sleeps ~200 ms in the panel driver
 	// (generic_panel_prepare: 20 + 10 + 50 ms, its init sequence, 120 ms); drmModeSetCrtc did one after the other
 	// (~0.65 s from banana-ui's start to its first frame on the RG DS, 20 ms on a restart with them lit). One nonblocking
 	// atomic modeset per CRTC instead, so the two power-ups overlap (the display controller's own part is under its
@@ -253,20 +323,20 @@ namespace banana
 	bool Display::lightBoth()
 	{
 		bool dark = false;
-		for (int s = 0; s < 2; s++)
+		for (int s = 0; s < panelCount; s++)
 			if (drmModeCrtc* c = drmModeGetCrtc(fd, p[s].crtc)) { if (!c->mode_valid) dark = true; drmModeFreeCrtc(c); }
 		if (!dark || drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1)) return false;
 		drmModeAtomicReq* req[2] = {};
 		uint32_t blob[2] = {};
 		bool ok = true;
-		for (int s = 0; s < 2 && ok; s++)
+		for (int s = 0; s < panelCount && ok; s++)
 		{
 			uint32_t plane = primaryPlane(fd, p[s].crtc);
 			uint32_t modeId = propId(fd, p[s].crtc, DRM_MODE_OBJECT_CRTC, "MODE_ID");
 			uint32_t active = propId(fd, p[s].crtc, DRM_MODE_OBJECT_CRTC, "ACTIVE");
 			uint32_t connCrtc = propId(fd, p[s].conn, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID");
 			const char* names[] = { "FB_ID", "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H" };
-			const uint64_t values[] = { p[s].buf[p[s].front].fb, p[s].crtc, 0, 0, (uint64_t)W << 16, (uint64_t)H << 16, 0, 0, (uint64_t)W, (uint64_t)H };
+			const uint64_t values[] = { p[s].buf[p[s].front].fb, p[s].crtc, 0, 0, (uint64_t)physW << 16, (uint64_t)physH << 16, 0, 0, (uint64_t)physW, (uint64_t)physH };
 			ok = plane && modeId && active && connCrtc && !drmModeCreatePropertyBlob(fd, p[s].mode, sizeof p[s].mode, &blob[s]);
 			req[s] = drmModeAtomicAlloc();
 			ok = ok && req[s] && drmModeAtomicAddProperty(req[s], p[s].crtc, modeId, blob[s]) >= 0 &&
@@ -283,7 +353,7 @@ namespace banana
 		waiting = 0;
 		int lit = 0;
 		const uint32_t commitFlags = DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT;
-		for (int s = 0; s < 2 && ok; s++)
+		for (int s = 0; s < panelCount && ok; s++)
 		{
 			// a failed commit (the panel's power-up, its mode, a property) is retried once after a delay, blocking
 			// and with ALLOW_MODESET; both the failure and the retry's outcome are logged with the panel's connector
@@ -325,15 +395,15 @@ namespace banana
 				drmHandleEvent(fd, &ev);
 			}
 		}
-		for (int s = 0; s < 2; s++)
+		for (int s = 0; s < panelCount; s++)
 		{
 			if (req[s]) drmModeAtomicFree(req[s]);
 			if (blob[s]) drmModeDestroyPropertyBlob(fd, blob[s]);
 		}
-		const bool both = lit == 2 && waiting == 0;
+		const bool both = lit == panelCount && waiting == 0;
 		if (!both)
-			displayLog("lightBoth: %d of 2 panels' modesets queued, %d flip event%s still pending%s",
-				lit, waiting, waiting == 1 ? "" : "s", handOver ? " (handing over)" : "");
+			displayLog("lightBoth: %d of %d panels' modesets queued, %d flip event%s still pending%s",
+				lit, panelCount, waiting, waiting == 1 ? "" : "s", handOver ? " (handing over)" : "");
 		return both;
 	}
 
@@ -384,7 +454,7 @@ namespace banana
 		if (fd < 0) return;
 		drmSetMaster(fd);
 		if (leased < 0) planesUpright(fd);
-		for (int s = 0; s < 2; s++)
+		for (int s = 0; s < panelCount; s++)
 			if (s != leased) setCrtc(s, p[s].buf[p[s].front].fb, "restore");
 		pending = 0;
 	}
@@ -394,7 +464,7 @@ namespace banana
 	void Display::blank()
 	{
 		if (fd < 0) return;
-		for (int s = 0; s < 2; s++)
+		for (int s = 0; s < panelCount; s++)
 		{
 			if (s == leased) continue;
 			Panel& pn = p[s];
@@ -433,17 +503,17 @@ namespace banana
 	std::string Display::applyColors(int prefer)
 	{
 		const ScreenColors& c = colors;
-		int target = c.tableScreen(prefer);
+		int target = panelCount == 1 ? (c.corrected(activeScr) ? 0 : -1) : c.tableScreen(prefer);
 		// the other screen corrected, when both are: what the menu draws there, corrected as it is copied out (#74).
 		// The buffers drawn before the change are copied again in full on the next frames.
-		int soft = target >= 0 && c.corrected(1 - target) ? 1 - target : -1;
+		int soft = panelCount == 2 && target >= 0 && c.corrected(1 - target) ? 1 - target : -1;
 		if (soft >= 0) softTable.build(c.cal[soft]);
 		if (soft != softScreen || soft >= 0)
-			for (auto& pn : p) pn.missed[0] = pn.missed[1] = Damage{ 0, 0, W, H };
+			for (int s = 0; s < panelCount; s++) p[s].missed[0] = p[s].missed[1] = Damage{ 0, 0, W, H };
 		softScreen = soft;
 		if (fd < 0) return "no display";
 		// the other screen's table off first: the kernel refuses a second one
-		for (int s = 0; s < 2; s++)
+		for (int s = 0; s < panelCount; s++)
 		{
 			if (s == target) continue;
 			uint64_t cur = 0;
@@ -452,6 +522,7 @@ namespace banana
 				return std::string("clearing screen ") + std::to_string(s) + "'s table: " + strerror(errno);
 		}
 		if (target < 0) return "";
+		int calIdx = panelCount == 1 ? activeScr : target;
 		uint64_t size = 0;
 		uint32_t id = crtcProp(fd, p[target].crtc, "GAMMA_LUT", nullptr);
 		crtcProp(fd, p[target].crtc, "GAMMA_LUT_SIZE", &size);
@@ -460,9 +531,9 @@ namespace banana
 		for (uint64_t i = 0; i < size; i++)
 		{
 			float in = (float)i / (float)(size - 1);
-			lut[i].red = (uint16_t)std::lround(c.cal[target].apply(0, in) * 65535);
-			lut[i].green = (uint16_t)std::lround(c.cal[target].apply(1, in) * 65535);
-			lut[i].blue = (uint16_t)std::lround(c.cal[target].apply(2, in) * 65535);
+			lut[i].red = (uint16_t)std::lround(c.cal[calIdx].apply(0, in) * 65535);
+			lut[i].green = (uint16_t)std::lround(c.cal[calIdx].apply(1, in) * 65535);
+			lut[i].blue = (uint16_t)std::lround(c.cal[calIdx].apply(2, in) * 65535);
 			lut[i].reserved = 0;
 		}
 		// the same table already there: left alone (setting one switches the table off for a frame: a flash on every
@@ -494,17 +565,70 @@ namespace banana
 		leased = -1;
 	}
 
+	static void blitRect(uint8_t* map, uint32_t pitch, const uint32_t* src, int W, const Damage& d, int physW, int physH, int rotDeg, int xOff, int yOff, const ColorTable* table)
+	{
+		static thread_local std::vector<uint32_t> row;
+		const int rw = d.x1 - d.x0;
+		if (table) row.resize((size_t)rw);
+		if (rotDeg == 0)
+		{
+			size_t n = (size_t)rw * 4;
+			for (int y = d.y0; y < d.y1; y++)
+			{
+				const uint32_t* s = src + (size_t)y * W + d.x0;
+				if (table) { table->row(row.data(), s, rw); s = row.data(); }
+				memcpy(map + (size_t)(y + yOff) * pitch + (size_t)(d.x0 + xOff) * 4, s, n);
+			}
+			return;
+		}
+		uint32_t* dst = (uint32_t*)map;
+		int pitchW = (int)(pitch / 4);
+		for (int y = d.y0; y < d.y1; y++)
+		{
+			const uint32_t* s = src + (size_t)y * W + d.x0;
+			if (table) { table->row(row.data(), s, rw); s = row.data(); }
+			if (rotDeg == 270)
+			{
+				int px = y + yOff;
+				for (int i = 0; i < rw; i++)
+				{
+					int py = physH - 1 - (d.x0 + i + xOff);
+					dst[(size_t)py * pitchW + px] = s[i];
+				}
+			}
+			else if (rotDeg == 90)
+			{
+				int px = physW - 1 - (y + yOff);
+				for (int i = 0; i < rw; i++)
+				{
+					int py = d.x0 + i + xOff;
+					dst[(size_t)py * pitchW + px] = s[i];
+				}
+			}
+			else if (rotDeg == 180)
+			{
+				int py = physH - 1 - (y + yOff);
+				for (int i = 0; i < rw; i++)
+				{
+					int px = physW - 1 - (d.x0 + i + xOff);
+					dst[(size_t)py * pitchW + px] = s[i];
+				}
+			}
+		}
+	}
+
 	bool Display::present(const uint32_t* const screens[2], const Damage dmg[2])
 	{
 		if (fd < 0 || pending) return false;
 		bool any = false;
-		for (int s = 0; s < 2; s++)
+		for (int s = 0; s < panelCount; s++)
 		{
 			if (s == leased) continue;	// a game draws there
+			int srcIdx = panelCount == 1 ? activeScr : s;
 			Panel& pn = p[s];
 			// the hidden buffer missed what changed since it was shown: this frame's part and the last frame's
 			int back = pn.front ^ 1;
-			Damage d = dmg[s];
+			Damage d = dmg[srcIdx];
 			d.add(pn.missed[back]);
 			pn.missed[back] = Damage();
 			d.x0 = std::max(d.x0, 0); d.y0 = std::max(d.y0, 0);
@@ -512,23 +636,8 @@ namespace banana
 			if (d.empty()) continue;
 			Buf& bf = pn.buf[back];
 			// only the columns that changed: the scanout buffer is uncached, every byte written costs
-			size_t n = (size_t)(d.x1 - d.x0) * 4;
-			if (s == softScreen)
-			{
-				// (the screen without the colour table, corrected here: a row at a time into cached memory, then copied out
-				// as before, the scanout buffer being uncached)
-				static thread_local std::vector<uint32_t> row;
-				row.resize((size_t)W);
-				for (int y = d.y0; y < d.y1; y++)
-				{
-					softTable.row(row.data(), screens[s] + (size_t)y * W + d.x0, d.x1 - d.x0);
-					memcpy(bf.map + (size_t)y * bf.pitch + (size_t)d.x0 * 4, row.data(), n);
-				}
-			}
-			else
-				for (int y = d.y0; y < d.y1; y++)
-					memcpy(bf.map + (size_t)y * bf.pitch + (size_t)d.x0 * 4, screens[s] + (size_t)y * W + d.x0, n);
-			pn.missed[pn.front].add(dmg[s]);	// the buffer going hidden misses this frame (and a repaint asked for: colours)
+			blitRect(bf.map, bf.pitch, screens[srcIdx], W, d, physW, physH, rotDeg, xOff, yOff, srcIdx == softScreen ? &softTable : nullptr);
+			pn.missed[pn.front].add(dmg[srcIdx]);	// the buffer going hidden misses this frame (and a repaint asked for: colours)
 			if (drmModePageFlip(fd, pn.crtc, bf.fb, DRM_MODE_PAGE_FLIP_EVENT, &pending) == 0)
 			{
 				pending++;
@@ -568,7 +677,7 @@ namespace banana
 		long long n = -1;
 		while (fgets(line, sizeof line, f))
 		{
-			if (!strstr(line, "fe040000.vop")) continue;
+			if (!strstr(line, "fe040000.vop") && !strstr(line, "ff400000.vop")) continue;
 			char* q = strchr(line, ':');
 			if (!q) break;
 			n = 0;
@@ -590,7 +699,7 @@ namespace banana
 		long long rate = (vopIrqs() - a) * 5;
 		static const long MIN = getenv("BANANA_STORM_MIN") ? atol(getenv("BANANA_STORM_MIN")) : 20000;	// (tests: 0 forces it)
 		if (rate < MIN) return -1;	// calm: two panels' vblanks and flips are ~120 a second
-		for (int s = 0; s < 2; s++) setCrtc(s, 0, "storm check off");
+		for (int s = 0; s < panelCount; s++) setCrtc(s, 0, "storm check off");
 		usleep(50000);
 		restore();
 		a = vopIrqs();
@@ -602,7 +711,7 @@ namespace banana
 
 	int Display::lease(int s)
 	{
-		if (fd < 0 || s < 0 || s > 1) return -1;
+		if (fd < 0 || panelCount < 2 || s < 0 || s > 1) return -1;
 		uint32_t plane = primaryPlane(fd, p[s].crtc);
 		if (!plane) return -1;
 		// both screens corrected: the colour table to the game's screen before it is leased (the game draws there

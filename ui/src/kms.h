@@ -36,6 +36,15 @@ namespace banana
 		bool isOpen() const { return fd >= 0; }
 		int width() const { return W; }
 		int height() const { return H; }
+		bool isSinglePanel() const { return panelCount == 1; }
+		int activeScreen() const { return activeScr; }
+		void setActiveScreen(int s);
+		int toggleScreen() { setActiveScreen(activeScr ^ 1); return activeScr; }
+		int physWidth() const { return physW; }
+		int physHeight() const { return physH; }
+		int rotateDeg() const { return rotDeg; }
+		int offsetX() const { return xOff; }
+		int offsetY() const { return yOff; }
 		int pollFd() const { return fd; }
 		bool flipPending() const { return pending > 0; }
 		bool masterAtOpen = false;	// the master was had at open() (else another program still held it after the wait)
@@ -69,6 +78,7 @@ namespace banana
 		struct Buf { uint32_t handle = 0, fb = 0, pitch = 0; uint64_t size = 0; uint8_t* map = nullptr; };
 		struct Panel { uint32_t conn = 0, crtc = 0; std::string connName; uint8_t mode[68]; Buf buf[2]; int front = 0; Damage missed[2]; int setFails = 0; };
 		int fd = -1, W = 0, H = 0, pending = 0, leased = -1;
+		int panelCount = 2, activeScr = 1, physW = 0, physH = 0, rotDeg = 0, xOff = 0, yOff = 0;
 		// the screen colours asked for, and the screen whose frames present() corrects (the second one corrected: #74)
 		ScreenColors colors;
 		int softScreen = -1;

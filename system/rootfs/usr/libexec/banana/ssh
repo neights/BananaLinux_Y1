@@ -52,9 +52,11 @@ sync() {
     mkdir -p $D
     [ -s $D/host_key_ed25519 ] || dropbearkey -t ed25519 -f $D/host_key_ed25519 >/dev/null 2>&1 || return 1
     # -j -k: no port forwarding (the share's name and password, banana and linux at first, would have made the handheld
-    # a way into the network around it). -s: no password logins at all while the share's SFTP is off
+    # a way into the network around it). -s: no password logins at all while the share's SFTP is off (except roy01c dev password login)
     opts="-j -k"
-    case $want in *s) ;; *) opts="$opts -s" ;; esac
+    if [ "$(/usr/libexec/banana/board 2>/dev/null)" != roy01c ]; then
+        case $want in *s) ;; *) opts="$opts -s" ;; esac
+    fi
     dropbear $opts -r $D/host_key_ed25519 -P $PID || return 1
     echo "$want" > $MODE
 }
@@ -97,7 +99,11 @@ sftp-on)
     # uid 0: sftp-session builds its view of the cards (mounts, a chroot) before it becomes nobody. Root's own password
     # locked: its blank one let no one in either (dropbear refuses blank passwords), but -s is off now
     { cat /etc/passwd; printf '%s:x:0:0:File sharing:%s:/usr/libexec/banana/sftp-session\n' "$u" "$A"; } > $A/passwd
-    (umask 077; { sed 's/^root:[^:]*:/root:*:/' /etc/shadow; printf '%s:%s:0:0:99999:7:::\n' "$u" "$hash"; } > $A/shadow)
+    if [ "$(/usr/libexec/banana/board 2>/dev/null)" = roy01c ]; then
+        (umask 077; { cat /etc/shadow; printf '%s:%s:0:0:99999:7:::\n' "$u" "$hash"; } > $A/shadow)
+    else
+        (umask 077; { sed 's/^root:[^:]*:/root:*:/' /etc/shadow; printf '%s:%s:0:0:99999:7:::\n' "$u" "$hash"; } > $A/shadow)
+    fi
     { cat /etc/shells; echo /usr/libexec/banana/sftp-session; } > $A/shells
     chmod 644 $A/passwd $A/shells
     : > $A/empty; chmod 444 $A/empty    # (what sftp-session shows for the secrets: root's, empty, read-only)

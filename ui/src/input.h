@@ -31,6 +31,8 @@ namespace banana
 		~Input() { close(); }
 		// bottomTouch: a fragment of the bottom touchscreen's device path ("fe5e0000.i2c")
 		void open(const std::string& bottomTouch, int panelW, int panelH);
+		void configureSinglePanel(bool on, int rotDeg, int physW, int physH, int xOff, int yOff, int activeScr = 1);
+		void setActiveScreen(int s);
 		void close();
 		// a device came or went in /dev/input (watched with inotify): open() again to take it
 		bool rescanDue() { bool r = rescan; rescan = false; return r; }
@@ -57,6 +59,8 @@ namespace banana
 		};
 		std::vector<Dev> devs;
 		int pw = 640, ph = 480;
+		bool singleMode = false;
+		int singleRot = 0, singlePhysW = 640, singlePhysH = 480, singleXOff = 0, singleYOff = 0, singleActiveScr = 1;
 		int watch = -1;
 		bool rescan = false;
 	};

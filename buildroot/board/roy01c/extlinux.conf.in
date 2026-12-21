@@ -1,0 +1,11 @@
+DEFAULT a
+TIMEOUT 0
+PROMPT 0
+LABEL a
+  LINUX /a/Image
+  FDT /a/rk3562-roy01c.dtb
+  APPEND root=PARTLABEL=banana-root-a rootfstype=squashfs ro rootwait quiet loglevel=3 console=ttyFIQ0,1500000 console=tty0 fbcon=rotate:3 init=/sbin/init rcupdate.rcu_expedited=1 cpufreq.default_governor=performance banana.board=roy01c
+LABEL b
+  LINUX /b/Image
+  FDT /b/rk3562-roy01c.dtb
+  APPEND root=PARTLABEL=banana-root-b rootfstype=squashfs ro rootwait quiet loglevel=3 console=ttyFIQ0,1500000 console=tty0 fbcon=rotate:3 init=/sbin/init rcupdate.rcu_expedited=1 cpufreq.default_governor=performance banana.board=roy01c
